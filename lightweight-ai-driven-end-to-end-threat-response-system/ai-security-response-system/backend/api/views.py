@@ -21,6 +21,388 @@ logger = logging.getLogger(__name__)
 
 
 # ============================================
+# 主页和文档
+# ============================================
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def api_root(request):
+    """API根路由 - 显示API文档"""
+    return JsonResponse({
+        'success': True,
+        'system': '轻量级AI驱动安全应急响应系统',
+        'version': '1.0.0',
+        'message': '欢迎使用AI安全应急响应系统API',
+        'api_endpoints': {
+            '日志事件': {
+                'GET /api/events/': '查询日志事件（支持分页、过滤）',
+                'POST /api/events/': '创建日志事件',
+            },
+            '采集器控制': {
+                'GET /api/collector/status/': '获取采集器状态',
+                'POST /api/collector/start/': '启动日志采集',
+                'POST /api/collector/stop/': '停止日志采集',
+            },
+            '告警管理': {
+                'GET /api/alerts/': '查询告警',
+                'PUT /api/alerts/<uuid>/': '更新告警状态',
+            },
+            '响应行动': {
+                'GET /api/actions/': '查询响应行动',
+                'POST /api/actions/': '创建响应行动',
+            },
+            '审计日志': {
+                'GET /api/audit/': '查询审计日志',
+            },
+            '统计信息': {
+                'GET /api/statistics/': '获取统计信息',
+            }
+        },
+        'quick_start': {
+            'step1': '查看采集器状态: GET /api/collector/status/',
+            'step2': '启动日志采集: POST /api/collector/start/',
+            'step3': '查询日志事件: GET /api/events/',
+            'step4': '查询告警: GET /api/alerts/',
+        },
+        'documentation': '/docs/',
+        'demo_script': 'python scripts/demo_collector.py'
+    })
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def api_docs(request):
+    """API文档页面"""
+    docs_html = """
+    <!DOCTYPE html>
+    <html lang="zh-CN">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>AI安全应急响应系统 - API文档</title>
+        <style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body {
+                font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+                background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+                min-height: 100vh;
+                padding: 20px;
+            }
+            .container {
+                max-width: 1200px;
+                margin: 0 auto;
+                background: white;
+                border-radius: 10px;
+                box-shadow: 0 10px 40px rgba(0,0,0,0.2);
+                overflow: hidden;
+            }
+            .header {
+                background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+                color: white;
+                padding: 40px;
+                text-align: center;
+            }
+            .header h1 {
+                font-size: 2.5em;
+                margin-bottom: 10px;
+            }
+            .header p {
+                font-size: 1.1em;
+                opacity: 0.9;
+            }
+            .content {
+                padding: 40px;
+            }
+            .section {
+                margin-bottom: 40px;
+            }
+            .section h2 {
+                color: #333;
+                border-bottom: 2px solid #667eea;
+                padding-bottom: 10px;
+                margin-bottom: 20px;
+            }
+            .endpoint {
+                background: #f5f5f5;
+                padding: 15px;
+                margin-bottom: 15px;
+                border-left: 4px solid #667eea;
+                border-radius: 4px;
+            }
+            .method {
+                display: inline-block;
+                padding: 4px 12px;
+                border-radius: 4px;
+                color: white;
+                font-weight: bold;
+                margin-right: 10px;
+                font-size: 0.9em;
+            }
+            .get { background: #61affe; }
+            .post { background: #49cc90; }
+            .put { background: #fca130; }
+            .delete { background: #f93e3e; }
+            .path {
+                font-family: 'Courier New', monospace;
+                color: #333;
+                font-weight: bold;
+            }
+            .desc {
+                color: #666;
+                margin-top: 8px;
+                font-size: 0.95em;
+            }
+            .code {
+                background: #f4f4f4;
+                padding: 15px;
+                border-radius: 4px;
+                overflow-x: auto;
+                margin: 10px 0;
+            }
+            .code pre {
+                margin: 0;
+                font-family: 'Courier New', monospace;
+                font-size: 0.9em;
+            }
+            .note {
+                background: #e3f2fd;
+                border-left: 4px solid #2196f3;
+                padding: 15px;
+                margin: 20px 0;
+                border-radius: 4px;
+            }
+            .footer {
+                background: #f5f5f5;
+                padding: 20px;
+                text-align: center;
+                color: #666;
+                border-top: 1px solid #ddd;
+            }
+            table {
+                width: 100%;
+                border-collapse: collapse;
+                margin: 15px 0;
+            }
+            th, td {
+                padding: 12px;
+                text-align: left;
+                border-bottom: 1px solid #ddd;
+            }
+            th {
+                background: #f5f5f5;
+                font-weight: bold;
+            }
+        </style>
+    </head>
+    <body>
+        <div class="container">
+            <div class="header">
+                <h1>🛡️ AI 安全应急响应系统</h1>
+                <p>轻量级AI驱动端到端威胁应急响应平台</p>
+            </div>
+            <div class="content">
+                <!-- 快速开始 -->
+                <div class="section">
+                    <h2>🚀 快速开始</h2>
+                    <div class="note">
+                        <strong>3个步骤开始使用：</strong>
+                        <ol style="margin-left: 20px; margin-top: 10px;">
+                            <li><code>GET /api/</code> - 查看API列表</li>
+                            <li><code>POST /api/collector/start/</code> - 启动日志采集</li>
+                            <li><code>GET /api/events/</code> - 查询采集的日志</li>
+                        </ol>
+                    </div>
+                </div>
+
+                <!-- 日志采集API -->
+                <div class="section">
+                    <h2>📊 日志采集相关API</h2>
+                    
+                    <div class="endpoint">
+                        <span class="method get">GET</span>
+                        <span class="path">/api/events/</span>
+                        <p class="desc">查询日志事件（支持分页、过滤）</p>
+                        <p class="desc"><strong>查询参数：</strong> page, page_size, event_type, hostname, start_time, end_time, search</p>
+                    </div>
+
+                    <div class="endpoint">
+                        <span class="method post">POST</span>
+                        <span class="path">/api/events/</span>
+                        <p class="desc">创建日志事件</p>
+                        <div class="code"><pre>{
+  "event_type": "file_write",
+  "hostname": "web-server",
+  "user": "root",
+  "source_ip": "192.168.1.1",
+  "file_path": "/tmp/shell.php",
+  "event_timestamp": "2024-03-15T10:30:00Z",
+  "extra_data": {}
+}</pre></div>
+                    </div>
+                </div>
+
+                <!-- 采集器控制API -->
+                <div class="section">
+                    <h2>🔧 采集器控制API</h2>
+                    
+                    <div class="endpoint">
+                        <span class="method get">GET</span>
+                        <span class="path">/api/collector/status/</span>
+                        <p class="desc">获取采集器运行状态</p>
+                    </div>
+
+                    <div class="endpoint">
+                        <span class="method post">POST</span>
+                        <span class="path">/api/collector/start/</span>
+                        <p class="desc">启动日志采集</p>
+                        <div class="code"><pre>{
+  "platforms": ["windows"],
+  "configs": {
+    "windows": {
+      "host": "localhost",
+      "port": 9999
+    }
+  }
+}</pre></div>
+                    </div>
+
+                    <div class="endpoint">
+                        <span class="method post">POST</span>
+                        <span class="path">/api/collector/stop/</span>
+                        <p class="desc">停止日志采集</p>
+                    </div>
+                </div>
+
+                <!-- 告警管理API -->
+                <div class="section">
+                    <h2>⚠️ 告警管理API</h2>
+                    
+                    <div class="endpoint">
+                        <span class="method get">GET</span>
+                        <span class="path">/api/alerts/</span>
+                        <p class="desc">查询告警信息</p>
+                        <p class="desc"><strong>查询参数：</strong> page, page_size, status, severity, threat_type</p>
+                    </div>
+
+                    <div class="endpoint">
+                        <span class="method put">PUT</span>
+                        <span class="path">/api/alerts/&lt;uuid&gt;/</span>
+                        <p class="desc">更新告警状态</p>
+                        <div class="code"><pre>{
+  "status": "confirmed"
+}</pre></div>
+                    </div>
+                </div>
+
+                <!-- 响应行动API -->
+                <div class="section">
+                    <h2>🎯 响应行动API</h2>
+                    
+                    <div class="endpoint">
+                        <span class="method get">GET</span>
+                        <span class="path">/api/actions/</span>
+                        <p class="desc">查询响应行动</p>
+                        <p class="desc"><strong>查询参数：</strong> page, page_size, status</p>
+                    </div>
+
+                    <div class="endpoint">
+                        <span class="method post">POST</span>
+                        <span class="path">/api/actions/</span>
+                        <p class="desc">创建响应行动</p>
+                        <div class="code"><pre>{
+  "alert_id": "uuid",
+  "action_type": "isolate_file",
+  "target": "/path/to/file",
+  "requires_approval": true
+}</pre></div>
+                    </div>
+                </div>
+
+                <!-- 审计和统计API -->
+                <div class="section">
+                    <h2>📈 审计和统计API</h2>
+                    
+                    <div class="endpoint">
+                        <span class="method get">GET</span>
+                        <span class="path">/api/audit/</span>
+                        <p class="desc">查询审计日志</p>
+                        <p class="desc"><strong>查询参数：</strong> page, page_size, log_type, operator</p>
+                    </div>
+
+                    <div class="endpoint">
+                        <span class="method get">GET</span>
+                        <span class="path">/api/statistics/</span>
+                        <p class="desc">获取统计信息（事件统计、告警统计等）</p>
+                    </div>
+                </div>
+
+                <!-- 数据模型 -->
+                <div class="section">
+                    <h2>💾 数据模型</h2>
+                    <table>
+                        <tr>
+                            <th>模型</th>
+                            <th>说明</th>
+                            <th>主要字段</th>
+                        </tr>
+                        <tr>
+                            <td>LogEvent</td>
+                            <td>日志事件</td>
+                            <td>event_type, hostname, user, file_path, command, process_name, extra_data</td>
+                        </tr>
+                        <tr>
+                            <td>Alert</td>
+                            <td>告警</td>
+                            <td>threat_type, severity, status, confidence, ai_analysis</td>
+                        </tr>
+                        <tr>
+                            <td>Action</td>
+                            <td>响应行动</td>
+                            <td>action_type, target, status, requires_approval, result</td>
+                        </tr>
+                        <tr>
+                            <td>AuditLog</td>
+                            <td>审计日志</td>
+                            <td>log_type, operator, before_state, after_state, note</td>
+                        </tr>
+                        <tr>
+                            <td>DetectionRule</td>
+                            <td>检测规则</td>
+                            <td>name, conditions, threat_type, severity, status</td>
+                        </tr>
+                    </table>
+                </div>
+
+                <!-- 常见问题 -->
+                <div class="section">
+                    <h2>❓ 常见问题</h2>
+                    <div class="note">
+                        <strong>Q: 如何使用Kellect采集日志？</strong><br>
+                        A: 查看 /docs/COLLECTOR_README.md 文档
+                    </div>
+                    <div class="note">
+                        <strong>Q: 我可以导入之前采集的JSON数据吗？</strong><br>
+                        A: 可以，使用 POST /api/events/ 接口上传JSON数据
+                    </div>
+                    <div class="note">
+                        <strong>Q: 如何启用威胁检测和AI分析？</strong><br>
+                        A: 等待规则引擎和AI模块的实现
+                    </div>
+                </div>
+            </div>
+
+            <div class="footer">
+                <p>🛡️ 轻量级AI驱动安全应急响应系统 v1.0.0</p>
+                <p>API Documentation | Powered by Django & Vue3</p>
+            </div>
+        </div>
+    </body>
+    </html>
+    """
+    return JsonResponse(docs_html, safe=False)
+
+
+# ============================================
 # 日志事件 API
 # ============================================
 
