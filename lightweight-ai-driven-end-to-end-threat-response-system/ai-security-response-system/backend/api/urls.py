@@ -26,4 +26,11 @@ urlpatterns = [
 
     # 统计 API
     path('statistics/', views.statistics_api, name='statistics'),
+
+    # 威胁分析 API（规则引擎集成）
+    path('analyze/', views.analyze_single, name='analyze_single'),
+    path('analyze/batch/', views.analyze_batch, name='analyze_batch'),
+    path('rules/', views.rules_overview, name='rules_overview'),
+    path('rules/reload/', views.rules_reload, name='rules_reload'),
+    path('explanations/generate/', views.generate_explanation, name='generate_explanation'),
 ]

@@ -16,6 +16,7 @@ from rest_framework.views import APIView
 
 from .models import LogEvent, Alert, Action, AuditLog, DetectionRule
 from .collector.kellect_collector import get_collector
+from .integration_hooks import analyze_log_event_and_create_alert
 
 logger = logging.getLogger(__name__)
 
@@ -515,11 +516,15 @@ def create_event(request):
 
         event.save()
 
+        # 调用规则引擎进行威胁分析
+        analysis = analyze_log_event_and_create_alert(event)
+
         return JsonResponse({
             'success': True,
             'data': {
                 'event_id': str(event.event_id),
-                'message': '事件创建成功'
+                'message': '事件创建成功',
+                'analysis': analysis
             }
         })
 
@@ -917,6 +922,172 @@ def statistics_api(request):
 
     except Exception as e:
         logger.error(f"获取统计信息失败: {e}")
+        return JsonResponse({
+            'success': False,
+            'error': str(e)
+        }, status=500)
+
+
+# ============================================
+# 威胁分析 API（规则引擎集成）
+# ============================================
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def analyze_single(request):
+    """单个事件威胁分析"""
+    try:
+        data = json.loads(request.body)
+        event_id = data.get('event_id')
+        
+        if not event_id:
+            return JsonResponse({
+                'success': False,
+                'error': '缺少 event_id 参数'
+            }, status=400)
+        
+        # 获取事件
+        event = LogEvent.objects.get(event_id=event_id)
+        
+        # 执行分析
+        analysis = analyze_log_event_and_create_alert(event)
+        
+        return JsonResponse({
+            'success': True,
+            'data': analysis
+        })
+        
+    except LogEvent.DoesNotExist:
+        return JsonResponse({
+            'success': False,
+            'error': '事件不存在'
+        }, status=404)
+    except Exception as e:
+        logger.error(f"事件分析失败: {e}")
+        return JsonResponse({
+            'success': False,
+            'error': str(e)
+        }, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def analyze_batch(request):
+    """批量事件分析"""
+    try:
+        from .integration_hooks import analyze_log_events_batch
+        data = json.loads(request.body)
+        event_ids = data.get('event_ids', [])
+        
+        if not event_ids:
+            return JsonResponse({
+                'success': False,
+                'error': '缺少 event_ids 参数'
+            }, status=400)
+        
+        # 获取事件列表
+        events = LogEvent.objects.filter(event_id__in=event_ids)
+        
+        # 批量分析
+        analysis = analyze_log_events_batch(events)
+        
+        return JsonResponse({
+            'success': True,
+            'data': analysis
+        })
+        
+    except Exception as e:
+        logger.error(f"批量分析失败: {e}")
+        return JsonResponse({
+            'success': False,
+            'error': str(e)
+        }, status=500)
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def rules_overview(request):
+    """获取内置规则概览"""
+    try:
+        from .integration_hooks import builtin_rules_overview
+        
+        overview = builtin_rules_overview()
+        
+        return JsonResponse({
+            'success': True,
+            'data': overview
+        })
+        
+    except Exception as e:
+        logger.error(f"获取规则概览失败: {e}")
+        return JsonResponse({
+            'success': False,
+            'error': str(e)
+        }, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def rules_reload(request):
+    """重新加载规则"""
+    try:
+        from .analyzer.rule_loader import reload_detection_rules
+        
+        reload_detection_rules()
+        
+        return JsonResponse({
+            'success': True,
+            'data': {
+                'message': '规则已重新加载'
+            }
+        })
+        
+    except Exception as e:
+        logger.error(f"规则重新加载失败: {e}")
+        return JsonResponse({
+            'success': False,
+            'error': str(e)
+        }, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def generate_explanation(request):
+    """生成威胁解释"""
+    try:
+        from .analyzer.explainer import generate_explanation
+        data = json.loads(request.body)
+        alert_id = data.get('alert_id')
+        
+        if not alert_id:
+            return JsonResponse({
+                'success': False,
+                'error': '缺少 alert_id 参数'
+            }, status=400)
+        
+        # 获取告警
+        alert = Alert.objects.get(alert_id=alert_id)
+        
+        # 获取关联的事件和分析数据
+        rule_match_details = alert.rule_match_details or {}
+        
+        # 生成解释
+        explanation = generate_explanation(rule_match_details)
+        
+        return JsonResponse({
+            'success': True,
+            'data': {
+                'explanation': explanation
+            }
+        })
+        
+    except Alert.DoesNotExist:
+        return JsonResponse({
+            'success': False,
+            'error': '告警不存在'
+        }, status=404)
+    except Exception as e:
+        logger.error(f"生成解释失败: {e}")
         return JsonResponse({
             'success': False,
             'error': str(e)
