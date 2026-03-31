@@ -59,6 +59,7 @@ export interface setType {
     mobile: boolean;
   };
   hideTabs: boolean;
+  isFullScreen: boolean;
 }
 
 export type menuType = {
