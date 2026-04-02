@@ -58,6 +58,8 @@ declare global {
     activePath?: string;
     /** 当前页面是否已经加载过 */
     loaded?: boolean;
+    /** 是否为全屏模式（默认`false`）`可选` */
+    fullScreen?: boolean;
   }
 
   /**

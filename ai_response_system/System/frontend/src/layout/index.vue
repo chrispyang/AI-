@@ -31,12 +31,16 @@ import NavVertical from "./components/lay-sidebar/NavVertical.vue";
 import NavHorizontal from "./components/lay-sidebar/NavHorizontal.vue";
 import BackTopIcon from "@/assets/svg/back_top.svg?component";
 
+import { useRoute } from "vue-router";
+
 const appWrapperRef = ref();
 const { isDark } = useDark();
 const { layout } = useLayout();
 const isMobile = deviceDetection();
 const pureSetting = useSettingStoreHook();
 const { $storage } = useGlobal<GlobalPropertiesApi>();
+
+const route = useRoute();
 
 const set: setType = reactive({
   sidebar: computed(() => {
@@ -58,6 +62,10 @@ const set: setType = reactive({
       withoutAnimation: set.sidebar.withoutAnimation,
       mobile: set.device === "mobile"
     };
+  }),
+
+  isFullScreen: computed(() => {
+    return route.meta?.fullScreen === true;
   }),
 
   hideTabs: computed(() => {
@@ -157,9 +165,10 @@ const LayHeader = defineComponent({
 </script>
 
 <template>
-  <div ref="appWrapperRef" :class="['app-wrapper', set.classes]">
+  <div ref="appWrapperRef" :class="['app-wrapper', set.classes, { 'full-screen-mode': set.isFullScreen }]">
     <div
       v-show="
+        !set.isFullScreen &&
         set.device === 'mobile' &&
         set.sidebar.opened &&
         layout.includes('vertical')
@@ -169,6 +178,7 @@ const LayHeader = defineComponent({
     />
     <NavVertical
       v-show="
+        !set.isFullScreen &&
         !pureSetting.hiddenSideBar &&
         (layout.includes('vertical') || layout.includes('mix'))
       "
@@ -176,13 +186,17 @@ const LayHeader = defineComponent({
     <div
       :class="[
         'main-container',
-        pureSetting.hiddenSideBar ? 'main-hidden' : ''
+        pureSetting.hiddenSideBar ? 'main-hidden' : '',
+        set.isFullScreen ? 'full-screen-container' : ''
       ]"
     >
-      <div v-if="set.fixedHeader">
+      <div v-if="set.fixedHeader && !set.isFullScreen">
         <LayHeader />
         <!-- 主体内容 -->
         <LayContent :fixed-header="set.fixedHeader" />
+      </div>
+      <div v-else-if="set.isFullScreen">
+        <LayContent :fixed-header="false" />
       </div>
       <el-scrollbar v-else>
         <el-backtop
@@ -197,7 +211,7 @@ const LayHeader = defineComponent({
       </el-scrollbar>
     </div>
     <!-- 系统设置 -->
-    <LaySetting />
+    <LaySetting v-show="!set.isFullScreen"/>
   </div>
 </template>
 
@@ -217,6 +231,32 @@ const LayHeader = defineComponent({
     position: fixed;
     top: 0;
   }
+  
+  // 新增：全屏模式样式（在 .app-wrapper 内部嵌套）
+  &.full-screen-mode {
+    .main-container {
+      margin-left: 0 !important;
+      width: 100% !important;
+    }
+    .lay-content, :deep(.app-main) {
+      height: 100vh;
+      overflow: hidden;
+      padding: 0 !important;
+      margin: 0 !important;
+    }
+    :deep(.main-content) {
+      margin: 0 !important;
+    }
+    :deep(.layout-footer) {
+      display: none !important;
+    }
+  }
+}
+
+// 新增：全屏容器类
+.full-screen-container {
+  margin-left: 0 !important;
+  width: 100% !important;
 }
 
 .app-mask {
