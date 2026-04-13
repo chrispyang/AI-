@@ -33,4 +33,12 @@ urlpatterns = [
     path('rules/', views.rules_overview, name='rules_overview'),
     path('rules/reload/', views.rules_reload, name='rules_reload'),
     path('explanations/generate/', views.generate_explanation, name='generate_explanation'),
+
+    # LLM 大模型 API
+    path('llm/health/', views.llm_health, name='llm_health'),
+    path('llm/config/', views.llm_config, name='llm_config'),
+    path('llm/explain/', views.llm_explain_threat, name='llm_explain_threat'),
+    path('llm/response-plan/', views.llm_response_plan, name='llm_response_plan'),
+    path('llm/executive-summary/', views.llm_executive_summary, name='llm_executive_summary'),
+    path('llm/mitre-map/', views.llm_mitre_map, name='llm_mitre_map'),
 ]

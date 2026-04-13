@@ -1092,3 +1092,148 @@ def generate_explanation(request):
             'success': False,
             'error': str(e)
         }, status=500)
+
+
+# ============================================
+# LLM 大模型 API
+# ============================================
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def llm_health(request):
+    """检测 LM Studio 离线大模型连通性"""
+    try:
+        from .LLMBase.service import get_llm_service
+        service = get_llm_service()
+        result = service.health_check()
+        return JsonResponse({
+            'success': True,
+            'data': result
+        })
+    except Exception as e:
+        logger.error(f"LLM 健康检查失败: {e}")
+        return JsonResponse({
+            'success': False,
+            'error': str(e)
+        }, status=500)
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def llm_config(request):
+    """获取当前 LLM 配置信息（脱敏）"""
+    try:
+        from .LLMBase.service import get_llm_service
+        service = get_llm_service()
+        config_info = service.get_config_info()
+        return JsonResponse({
+            'success': True,
+            'data': config_info
+        })
+    except Exception as e:
+        logger.error(f"获取 LLM 配置失败: {e}")
+        return JsonResponse({
+            'success': False,
+            'error': str(e)
+        }, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def llm_explain_threat(request):
+    """
+    使用 LLM 解读威胁场景
+    Body:
+        scenario (str): 攻击场景代码
+        matched_labels (list): 匹配标签
+        severity (str): 严重级别
+        confidence (float): 置信度
+        normalized_events (list): 规范化事件列表（可选）
+    """
+    try:
+        from .LLMBase.service import get_llm_service
+        data = json.loads(request.body)
+
+        result = get_llm_service().explain_threat(
+            scenario=data.get('scenario', 'UNKNOWN'),
+            matched_labels=data.get('matched_labels', []),
+            severity=data.get('severity', 'unknown'),
+            confidence=float(data.get('confidence', 0.0)),
+            normalized_events=data.get('normalized_events', []),
+        )
+        return JsonResponse({'success': True, 'data': result})
+    except Exception as e:
+        logger.error(f"LLM 威胁解读失败: {e}")
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def llm_response_plan(request):
+    """
+    使用 LLM 生成应急响应方案
+    Body:
+        scenario (str): 攻击场景
+        severity (str): 严重级别
+        normalized_events (list): 规范化事件
+        recommended_actions (list): 规则引擎推荐行动
+    """
+    try:
+        from .LLMBase.service import get_llm_service
+        data = json.loads(request.body)
+
+        result = get_llm_service().recommend_response(
+            scenario=data.get('scenario', 'UNKNOWN'),
+            severity=data.get('severity', 'unknown'),
+            normalized_events=data.get('normalized_events', []),
+            recommended_actions=data.get('recommended_actions', []),
+        )
+        return JsonResponse({'success': True, 'data': result})
+    except Exception as e:
+        logger.error(f"LLM 响应方案生成失败: {e}")
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def llm_executive_summary(request):
+    """
+    生成管理层安全事件简报
+    Body:
+        detection_result (dict): DetectionResult.to_dict() 的输出
+        actions_taken (list): 已采取的行动（可选）
+    """
+    try:
+        from .LLMBase.service import get_llm_service
+        data = json.loads(request.body)
+
+        result = get_llm_service().generate_executive_summary(
+            detection_result=data.get('detection_result', {}),
+            actions_taken=data.get('actions_taken'),
+        )
+        return JsonResponse({'success': True, 'data': result})
+    except Exception as e:
+        logger.error(f"LLM 简报生成失败: {e}")
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def llm_mitre_map(request):
+    """
+    将行为描述映射到 MITRE ATT&CK 技术
+    Body:
+        behavior_description (str): 行为描述文本
+    """
+    try:
+        from .LLMBase.service import get_llm_service
+        data = json.loads(request.body)
+        description = data.get('behavior_description', '')
+        if not description:
+            return JsonResponse({'success': False, 'error': '缺少 behavior_description'}, status=400)
+
+        result = get_llm_service().map_to_mitre(behavior_description=description)
+        return JsonResponse({'success': True, 'data': result})
+    except Exception as e:
+        logger.error(f"MITRE ATT&CK 映射失败: {e}")
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)

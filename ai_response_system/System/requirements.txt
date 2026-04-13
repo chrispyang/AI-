@@ -5,3 +5,8 @@ psycopg2-binary
 PyYAML
 requests
 python-dotenv
+# LangChain + LM Studio 离线大模型集成
+langchain>=0.2.0
+langchain-openai>=0.1.0
+langchain-core>=0.2.0
+openai>=1.0.0
