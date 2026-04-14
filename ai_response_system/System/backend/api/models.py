@@ -291,6 +291,59 @@ class AuditLog(models.Model):
         return f"AuditLog: {self.log_type} by {self.operator}"
 
 
+class ThreatLog(models.Model):
+    """
+    威胁日志模型 - 存储触发告警的规范化危险事件
+    每条告警对应 1~N 条 ThreatLog，记录参与检测的具体日志行
+    对应数据库表：api_threatlog
+    """
+    log_id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+
+    # 关联告警（告警删除时同步删除）
+    alert = models.ForeignKey(Alert, on_delete=models.CASCADE, related_name='threat_logs')
+
+    # 关联原始日志（可为空：批量分析时原始 LogEvent 可能不唯一）
+    log_event = models.ForeignKey(
+        'LogEvent', on_delete=models.SET_NULL, null=True, blank=True, related_name='threat_logs'
+    )
+
+    # 规范化后的完整事件数据（SecurityEvent.to_dict() 的结果）
+    normalized_data = models.JSONField(default=dict)
+
+    # 常用字段提取（便于查询和溯源图渲染，不需要反序列化 JSON）
+    host = models.CharField(max_length=255, default='')
+    event_type = models.CharField(max_length=100, default='')
+    process_name = models.CharField(max_length=255, default='')
+    process_pid = models.IntegerField(null=True, blank=True)
+    parent_pid = models.IntegerField(null=True, blank=True)
+    ppname = models.CharField(max_length=255, default='', blank=True)   # 父进程名
+    command_line = models.TextField(default='', blank=True)
+    file_path = models.CharField(max_length=1024, default='', blank=True)
+    src_ip = models.CharField(max_length=64, default='', blank=True)
+    dst_ip = models.CharField(max_length=64, default='', blank=True)
+    username = models.CharField(max_length=255, default='', blank=True)
+
+    # 该事件贡献的标签
+    contributed_labels = models.JSONField(default=list, blank=True)
+
+    # 事件原始时间戳
+    event_timestamp = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'api_threatlog'
+        indexes = [
+            models.Index(fields=['alert', 'event_timestamp']),
+            models.Index(fields=['host', 'process_name']),
+        ]
+        ordering = ['event_timestamp']
+        verbose_name = '威胁日志'
+        verbose_name_plural = '威胁日志'
+
+    def __str__(self):
+        return f"ThreatLog: {self.event_type} @ {self.host} ({self.process_name})"
+
+
 class ThreatStatistic(models.Model):
     """
     威胁统计模型 - 存储统计数据（可选）

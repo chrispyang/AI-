@@ -156,8 +156,8 @@ export async function fetchRules(params?: Record<string, any>): Promise<Rule[]> 
 
 export async function fetchEvents(params?: Record<string, any>): Promise<LogEvent[]> {
   const qs = new URLSearchParams(params || {}).toString();
-  const res = await request<ApiResult<any> | any[]>(`${API_BASE}/events${qs ? `?${qs}` : ""}`);
-  const rows = Array.isArray(res) ? res : res.results || [];
+  const res = await request<any>(`${API_BASE}/events${qs ? `?${qs}` : ""}`);
+  const rows = Array.isArray(res) ? res : res.data?.events || res.results || [];
   return rows.map((item, index) => ({
     id: item.id ?? index + 1,
     timestamp: item.timestamp || item.created_at || "",
@@ -171,8 +171,8 @@ export async function fetchEvents(params?: Record<string, any>): Promise<LogEven
 
 export async function fetchAlerts(params?: Record<string, any>): Promise<Alert[]> {
   const qs = new URLSearchParams(params || {}).toString();
-  const res = await request<ApiResult<any> | any[]>(`${API_BASE}/alerts${qs ? `?${qs}` : ""}`);
-  const rows = Array.isArray(res) ? res : res.results || [];
+  const res = await request<any>(`${API_BASE}/alerts${qs ? `?${qs}` : ""}`);
+  const rows = Array.isArray(res) ? res : res.data?.alerts || res.results || [];
   return rows.map((item, index) => ({
     id: item.id ?? index + 1000,
     timestamp: item.timestamp || item.created_at || "",

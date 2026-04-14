@@ -16,6 +16,7 @@ from rest_framework.views import APIView
 
 from .models import LogEvent, Alert, Action, AuditLog, DetectionRule
 from .collector.kellect_collector import get_collector
+from .collector.forensic_converter import convert_forensic_events
 from .integration_hooks import analyze_log_event_and_create_alert
 
 logger = logging.getLogger(__name__)
@@ -537,6 +538,44 @@ def create_event(request):
 
 
 # ============================================
+# 多源取证日志上传 API
+# ============================================
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def forensic_upload(request):
+    """接收靶机取证采集器上传的多源日志"""
+    try:
+        data = json.loads(request.body)
+        hostname = data.get('hostname', 'unknown')
+        events = data.get('events', [])
+
+        if not events:
+            return JsonResponse({'success': False, 'error': '无事件数据'}, status=400)
+
+        logger.info(f"收到取证数据上传: 主机={hostname}, 事件数={len(events)}")
+        result = convert_forensic_events(events, hostname)
+
+        logger.info(
+            f"取证数据处理完成: 入库={result['created']}, "
+            f"告警={result['alerts_created']}, 错误={result['errors']}"
+        )
+
+        return JsonResponse({
+            'success': True,
+            'created': result['created'],
+            'alerts_created': result['alerts_created'],
+            'errors': result['errors'],
+        })
+
+    except json.JSONDecodeError:
+        return JsonResponse({'success': False, 'error': 'JSON格式错误'}, status=400)
+    except Exception as e:
+        logger.error(f"取证数据上传失败: {e}")
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+# ============================================
 # 采集器控制 API
 # ============================================
 
@@ -569,9 +608,10 @@ def start_collection(request):
         data = json.loads(request.body) if request.body else {}
         platforms = data.get('platforms', None)  # ['windows', 'linux']
         configs = data.get('configs', None)
+        duration = data.get('duration', 300)  # 默认5分钟
 
         collector = get_collector()
-        collector.start_collection(platforms, configs)
+        collector.start_collection(platforms, configs, duration=duration)
 
         return JsonResponse({
             'success': True,
@@ -636,6 +676,27 @@ def alerts_api(request):
 
         alerts_data = []
         for alert in page_obj:
+            log_event = alert.log_event
+            extra = log_event.extra_data or {} if log_event else {}
+            ai = alert.ai_analysis or {}
+
+            event_info = None
+            if log_event:
+                event_info = {
+                    'event_id': str(log_event.event_id),
+                    'event_type': log_event.event_type,
+                    'hostname': log_event.hostname,
+                    'process_name': log_event.process_name,
+                    'process_id': log_event.process_id,
+                    'command': log_event.command or '',
+                    'file_path': log_event.file_path or '',
+                    'source_ip': log_event.source_ip or '',
+                    'user': log_event.user or '',
+                    'ppname': extra.get('ppname', ''),
+                    'original_event': extra.get('original_event', ''),
+                    'event_timestamp': log_event.event_timestamp.isoformat(),
+                }
+
             alerts_data.append({
                 'alert_id': str(alert.alert_id),
                 'threat_type': alert.threat_type,
@@ -644,14 +705,14 @@ def alerts_api(request):
                 'confidence': alert.confidence,
                 'description': alert.description,
                 'recommendation': alert.recommendation,
-                'ai_analysis': alert.ai_analysis,
+                'ai_analysis': ai,
+                'llm_threat_analysis': ai.get('llm_threat_analysis', ''),
+                'llm_response_plan': ai.get('llm_response_plan', ''),
+                'llm_used': ai.get('llm_used', False),
+                'matched_labels': (alert.rule_match_details or {}).get('matched_labels', []),
+                'matched_rules': (alert.rule_match_details or {}).get('matched_rules', []),
                 'created_at': alert.created_at.isoformat(),
-                'log_event': {
-                    'event_id': str(alert.log_event.event_id),
-                    'event_type': alert.log_event.event_type,
-                    'hostname': alert.log_event.hostname,
-                    'event_timestamp': alert.log_event.event_timestamp.isoformat(),
-                } if alert.log_event else None,
+                'log_event': event_info,
             })
 
         return JsonResponse({
@@ -1236,4 +1297,692 @@ def llm_mitre_map(request):
         return JsonResponse({'success': True, 'data': result})
     except Exception as e:
         logger.error(f"MITRE ATT&CK 映射失败: {e}")
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+# ============================================
+# 全流程 Pipeline API
+# ============================================
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def pipeline_start(request):
+    """
+    一键启动全流程：开始监听 → 自动存储 → 自动规则研判 → 自动LLM分析
+    Body (可选):
+        duration (int): 采集时长秒数，默认 600（10分钟）
+        port (int): 监听端口，默认 9999
+        clear_alerts (bool): 是否先清除旧告警，默认 false
+    """
+    try:
+        data = json.loads(request.body) if request.body else {}
+        duration = data.get('duration', 600)
+        port = data.get('port', 9999)
+
+        collector = get_collector()
+        if collector.is_running:
+            return JsonResponse({
+                'success': True,
+                'message': '采集器已在运行中',
+                'data': collector.get_status(),
+            })
+
+        clear = data.get('clear_alerts', False)
+        if clear:
+            old_count = Alert.objects.count()
+            Alert.objects.all().delete()
+            logger.info("Pipeline: 清除旧告警 %d 条", old_count)
+
+        configs = {
+            'windows': {
+                'event_flags': '0xaf',
+                'host': '0.0.0.0',
+                'port': port,
+            }
+        }
+
+        collector.start_collection(
+            platforms=['windows'],
+            configs=configs,
+            duration=duration,
+        )
+
+        return JsonResponse({
+            'success': True,
+            'message': f'全流程已启动：监听端口 {port}，时长 {duration}s，收到事件自动存储→规则研判→LLM分析',
+            'data': {
+                'port': port,
+                'duration': duration,
+                'pipeline': '采集 → 存储DB → 规则引擎 → 生成告警 → LLM深度分析',
+            }
+        })
+    except Exception as e:
+        logger.error("Pipeline 启动失败: %s", e)
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def pipeline_status(request):
+    """获取全流程运行状态：采集器 + 告警 + LLM 分析进度"""
+    try:
+        collector = get_collector()
+        collector_status_data = collector.get_status()
+
+        total_events = LogEvent.objects.count()
+        total_alerts = Alert.objects.count()
+
+        llm_done = 0
+        llm_pending = 0
+        for alert in Alert.objects.all().only('ai_analysis'):
+            ai = alert.ai_analysis or {}
+            if ai.get('llm_used') or ai.get('llm_threat_analysis'):
+                llm_done += 1
+            else:
+                llm_pending += 1
+
+        recent_alerts = []
+        for alert in Alert.objects.select_related('log_event').order_by('-created_at')[:5]:
+            le = alert.log_event
+            ai = alert.ai_analysis or {}
+            recent_alerts.append({
+                'alert_id': str(alert.alert_id),
+                'threat_type': alert.threat_type,
+                'severity': alert.severity,
+                'process': le.process_name if le else '',
+                'command': (le.command or '')[:80] if le else '',
+                'llm_done': bool(ai.get('llm_threat_analysis')),
+            })
+
+        return JsonResponse({
+            'success': True,
+            'data': {
+                'collector': collector_status_data,
+                'total_events': total_events,
+                'total_alerts': total_alerts,
+                'llm_analysis_done': llm_done,
+                'llm_analysis_pending': llm_pending,
+                'recent_alerts': recent_alerts,
+                'pipeline_stage': _get_pipeline_stage(collector_status_data, total_alerts, llm_done),
+            }
+        })
+    except Exception as e:
+        logger.error("Pipeline 状态查询失败: %s", e)
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+def _get_pipeline_stage(collector_status_data, total_alerts, llm_done):
+    """判断当前流程阶段"""
+    if collector_status_data.get('is_running'):
+        if total_alerts == 0:
+            return '采集中（等待事件触发告警）'
+        elif llm_done < total_alerts:
+            return f'采集+分析中（{llm_done}/{total_alerts} 条LLM分析完成）'
+        else:
+            return f'采集中（全部 {total_alerts} 条告警已完成LLM分析）'
+    else:
+        if total_alerts == 0:
+            return '空闲（无告警）'
+        elif llm_done < total_alerts:
+            return f'LLM分析中（{llm_done}/{total_alerts}）'
+        else:
+            return f'全部完成（{total_alerts} 条告警，{llm_done} 条LLM分析）'
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def pipeline_results(request):
+    """
+    获取全流程结果：所有告警 + LLM 分析文本，供前端展示
+    Query params:
+        limit (int): 返回条数，默认 50
+        with_llm (bool): 只返回有LLM分析的告警，默认 false
+    """
+    try:
+        limit = int(request.GET.get('limit', 50))
+        with_llm_only = request.GET.get('with_llm', '').lower() in ('true', '1', 'yes')
+
+        queryset = Alert.objects.select_related('log_event').order_by('-created_at')
+
+        results = []
+        count = 0
+        for alert in queryset.iterator():
+            if count >= limit:
+                break
+
+            ai = alert.ai_analysis or {}
+            llm_text = ai.get('llm_threat_analysis', '')
+            llm_plan = ai.get('llm_response_plan', '')
+
+            if with_llm_only and not llm_text:
+                continue
+
+            le = alert.log_event
+            extra = le.extra_data or {} if le else {}
+
+            results.append({
+                'alert_id': str(alert.alert_id),
+                'threat_type': alert.threat_type,
+                'severity': alert.severity,
+                'confidence': alert.confidence,
+                'status': alert.status,
+                'description': alert.description,
+                'recommendation': alert.recommendation,
+                'matched_labels': (alert.rule_match_details or {}).get('matched_labels', []),
+                'matched_rules': (alert.rule_match_details or {}).get('matched_rules', []),
+                'created_at': alert.created_at.isoformat(),
+                'llm_threat_analysis': llm_text,
+                'llm_response_plan': llm_plan,
+                'llm_used': ai.get('llm_used', False),
+                'event': {
+                    'event_id': str(le.event_id),
+                    'event_type': le.event_type,
+                    'hostname': le.hostname,
+                    'process_name': le.process_name or '',
+                    'process_id': le.process_id,
+                    'command': le.command or '',
+                    'file_path': le.file_path or '',
+                    'source_ip': le.source_ip or '',
+                    'ppname': extra.get('ppname', ''),
+                    'original_event': extra.get('original_event', ''),
+                    'timestamp': le.event_timestamp.isoformat() if le.event_timestamp else '',
+                } if le else None,
+            })
+            count += 1
+
+        total_alerts = Alert.objects.count()
+        total_events = LogEvent.objects.count()
+
+        return JsonResponse({
+            'success': True,
+            'data': {
+                'summary': {
+                    'total_events': total_events,
+                    'total_alerts': total_alerts,
+                    'returned': len(results),
+                    'llm_analyzed': sum(1 for r in results if r['llm_threat_analysis']),
+                },
+                'alerts': results,
+            }
+        })
+    except Exception as e:
+        logger.error("Pipeline 结果查询失败: %s", e)
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def pipeline_reanalyze(request):
+    """
+    对已有告警重新触发 LLM 分析（用于 LLM 连接恢复后补充分析）
+    Body (可选):
+        limit (int): 最多处理条数，默认 20
+    """
+    try:
+        data = json.loads(request.body) if request.body else {}
+        limit = data.get('limit', 20)
+
+        from .LLMBase.service import get_llm_service
+        service = get_llm_service()
+
+        pending = []
+        for alert in Alert.objects.select_related('log_event').order_by('-created_at'):
+            ai = alert.ai_analysis or {}
+            if not ai.get('llm_threat_analysis'):
+                pending.append(alert)
+            if len(pending) >= limit:
+                break
+
+        success_count = 0
+        for alert in pending:
+            try:
+                details = alert.rule_match_details or {}
+                llm_result = service.explain_threat(
+                    scenario=alert.threat_type,
+                    matched_labels=details.get('matched_labels', []),
+                    severity=alert.severity,
+                    confidence=alert.confidence,
+                    normalized_events=[],
+                )
+                resp_result = service.recommend_response(
+                    scenario=alert.threat_type,
+                    severity=alert.severity,
+                    normalized_events=[],
+                    recommended_actions=alert.recommendation.split('\n') if alert.recommendation else [],
+                )
+
+                ai_data = alert.ai_analysis or {}
+                ai_data['llm_threat_analysis'] = llm_result.get('analysis', '')
+                ai_data['llm_used'] = llm_result.get('llm_used', False)
+                ai_data['llm_response_plan'] = resp_result.get('response_plan', '')
+                ai_data['llm_response_used'] = resp_result.get('llm_used', False)
+                alert.ai_analysis = ai_data
+                alert.save(update_fields=['ai_analysis'])
+                success_count += 1
+            except Exception as exc:
+                logger.warning("LLM 补充分析失败 (alert=%s): %s", alert.alert_id, exc)
+
+        return JsonResponse({
+            'success': True,
+            'data': {
+                'total_pending': len(pending),
+                'success': success_count,
+                'failed': len(pending) - success_count,
+            }
+        })
+    except Exception as e:
+        logger.error("Pipeline 重新分析失败: %s", e)
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+# ============================================
+# 专家自定义规则 CRUD
+# ============================================
+
+# 合法标签码集合，用于输入校验
+_VALID_LABEL_CODES = {
+    "PT1", "PT2", "PT3", "PT4", "PT7", "PT8", "PT9", "PT10", "PT11",
+    "FT1", "FT7", "FS3", "PS1", "PS2", "PS3", "PS4", "PS5",
+}
+
+# conditions.match 支持的字段
+_VALID_MATCH_FIELDS = {
+    "process_name", "command_contains", "event_type",
+    "file_path_contains", "original_event", "ppname", "registry_key_contains",
+}
+
+
+def _validate_rule_conditions(conditions: dict) -> str | None:
+    """
+    校验 conditions JSON 格式。
+    返回 None 表示合法；返回字符串表示错误信息。
+    """
+    if not isinstance(conditions, dict):
+        return "conditions 必须是 JSON 对象"
+
+    match_spec = conditions.get('match')
+    if match_spec is None:
+        return "conditions 必须包含 'match' 字段"
+    if not isinstance(match_spec, dict):
+        return "conditions.match 必须是 JSON 对象"
+
+    for key, val in match_spec.items():
+        if key not in _VALID_MATCH_FIELDS:
+            return f"conditions.match 包含未知字段: {key}，允许字段: {sorted(_VALID_MATCH_FIELDS)}"
+        if not isinstance(val, list):
+            return f"conditions.match.{key} 必须是字符串列表"
+        if not all(isinstance(v, str) for v in val):
+            return f"conditions.match.{key} 列表元素必须全为字符串"
+
+    labels = conditions.get('labels')
+    if labels is None:
+        return "conditions 必须包含 'labels' 字段"
+    if not isinstance(labels, list) or len(labels) == 0:
+        return "conditions.labels 必须是非空列表"
+    invalid = [l for l in labels if l not in _VALID_LABEL_CODES]
+    if invalid:
+        return f"conditions.labels 包含无效标签码: {invalid}，有效码: {sorted(_VALID_LABEL_CODES)}"
+
+    # 至少一个非空 match 字段
+    if not any(v for v in match_spec.values()):
+        return "conditions.match 至少需要一个非空匹配字段"
+
+    return None
+
+
+@csrf_exempt
+@api_view(['GET', 'POST'])
+@permission_classes([AllowAny])
+def custom_rules_api(request):
+    """
+    GET  /api/rules/custom/  — 列出所有专家自定义规则
+    POST /api/rules/custom/  — 新增专家自定义规则（立即生效）
+
+    POST Body:
+        name        (str, 必填)  规则名称，全局唯一
+        description (str, 可选)  规则描述
+        threat_type (str, 可选)  威胁类型标签，如 "credential_theft"
+        severity    (str, 可选)  critical / high / medium / low，默认 medium
+        conditions  (obj, 必填)  {
+            "match": {
+                "process_name":         ["mimikatz.exe"],
+                "command_contains":     ["lsass"],
+                "event_type":           ["process_create"],
+                "file_path_contains":   [".encrypted"],
+                "original_event":       ["processstart"],
+                "ppname":               ["cmd.exe"],
+                "registry_key_contains":["\\\\run\\\\"]
+            },
+            "labels": ["PS3", "PT10"]
+        }
+    """
+    if request.method == 'GET':
+        status_filter = request.GET.get('status')  # 可选：active/inactive/testing
+        qs = DetectionRule.objects.exclude(name='builtin-threat-analysis-v1').order_by('-created_at')
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+        rules = []
+        for r in qs:
+            rules.append({
+                'rule_id': str(r.rule_id),
+                'name': r.name,
+                'description': r.description,
+                'threat_type': r.threat_type,
+                'severity': r.severity,
+                'status': r.status,
+                'conditions': r.conditions,
+                'version': r.version,
+                'created_at': r.created_at.isoformat(),
+                'updated_at': r.updated_at.isoformat(),
+            })
+        return JsonResponse({'success': True, 'data': rules, 'total': len(rules)})
+
+    # POST — 新增规则
+    try:
+        body = json.loads(request.body)
+    except (json.JSONDecodeError, ValueError):
+        return JsonResponse({'success': False, 'error': '请求体必须是合法 JSON'}, status=400)
+
+    name = (body.get('name') or '').strip()
+    if not name:
+        return JsonResponse({'success': False, 'error': 'name 字段不能为空'}, status=400)
+
+    conditions = body.get('conditions')
+    err = _validate_rule_conditions(conditions)
+    if err:
+        return JsonResponse({'success': False, 'error': err}, status=400)
+
+    severity = body.get('severity', 'medium')
+    if severity not in {'critical', 'high', 'medium', 'low'}:
+        return JsonResponse({'success': False, 'error': 'severity 必须是 critical/high/medium/low'}, status=400)
+
+    if DetectionRule.objects.filter(name=name).exists():
+        return JsonResponse({'success': False, 'error': f'规则名称 "{name}" 已存在'}, status=409)
+
+    rule = DetectionRule.objects.create(
+        name=name,
+        description=body.get('description', ''),
+        threat_type=body.get('threat_type', 'expert_rule'),
+        severity=severity,
+        conditions=conditions,
+        status='active',
+        version=1,
+    )
+    logger.info("专家规则已创建并生效: %s (id=%s)", name, rule.rule_id)
+    return JsonResponse({
+        'success': True,
+        'message': f'规则 "{name}" 已创建并立即生效',
+        'data': {
+            'rule_id': str(rule.rule_id),
+            'name': rule.name,
+            'description': rule.description,
+            'threat_type': rule.threat_type,
+            'severity': rule.severity,
+            'status': rule.status,
+            'conditions': rule.conditions,
+            'created_at': rule.created_at.isoformat(),
+        }
+    }, status=201)
+
+
+@csrf_exempt
+@api_view(['GET', 'PUT', 'DELETE'])
+@permission_classes([AllowAny])
+def custom_rule_detail(request, rule_id):
+    """
+    GET    /api/rules/custom/<uuid>/  — 查看单条规则详情
+    PUT    /api/rules/custom/<uuid>/  — 更新规则（支持 name/description/conditions/severity/status/threat_type）
+    DELETE /api/rules/custom/<uuid>/  — 删除规则
+
+    PUT Body (所有字段均可选，只更新传入的字段):
+        name, description, threat_type, severity, conditions, status
+    """
+    try:
+        rule = DetectionRule.objects.get(rule_id=rule_id)
+    except DetectionRule.DoesNotExist:
+        return JsonResponse({'success': False, 'error': '规则不存在'}, status=404)
+
+    if rule.name == 'builtin-threat-analysis-v1':
+        return JsonResponse({'success': False, 'error': '内置规则不可修改'}, status=403)
+
+    if request.method == 'GET':
+        return JsonResponse({
+            'success': True,
+            'data': {
+                'rule_id': str(rule.rule_id),
+                'name': rule.name,
+                'description': rule.description,
+                'threat_type': rule.threat_type,
+                'severity': rule.severity,
+                'status': rule.status,
+                'conditions': rule.conditions,
+                'version': rule.version,
+                'created_at': rule.created_at.isoformat(),
+                'updated_at': rule.updated_at.isoformat(),
+            }
+        })
+
+    if request.method == 'DELETE':
+        rule_name = rule.name
+        rule.delete()
+        logger.info("专家规则已删除: %s", rule_name)
+        return JsonResponse({'success': True, 'message': f'规则 "{rule_name}" 已删除'})
+
+    # PUT — 更新规则
+    try:
+        body = json.loads(request.body)
+    except (json.JSONDecodeError, ValueError):
+        return JsonResponse({'success': False, 'error': '请求体必须是合法 JSON'}, status=400)
+
+    update_fields = []
+
+    if 'name' in body:
+        new_name = (body['name'] or '').strip()
+        if not new_name:
+            return JsonResponse({'success': False, 'error': 'name 不能为空'}, status=400)
+        if DetectionRule.objects.filter(name=new_name).exclude(rule_id=rule_id).exists():
+            return JsonResponse({'success': False, 'error': f'规则名称 "{new_name}" 已存在'}, status=409)
+        rule.name = new_name
+        update_fields.append('name')
+
+    if 'description' in body:
+        rule.description = body['description'] or ''
+        update_fields.append('description')
+
+    if 'threat_type' in body:
+        rule.threat_type = body['threat_type'] or 'expert_rule'
+        update_fields.append('threat_type')
+
+    if 'severity' in body:
+        sev = body['severity']
+        if sev not in {'critical', 'high', 'medium', 'low'}:
+            return JsonResponse({'success': False, 'error': 'severity 必须是 critical/high/medium/low'}, status=400)
+        rule.severity = sev
+        update_fields.append('severity')
+
+    if 'status' in body:
+        st = body['status']
+        if st not in {'active', 'inactive', 'testing'}:
+            return JsonResponse({'success': False, 'error': 'status 必须是 active/inactive/testing'}, status=400)
+        rule.status = st
+        update_fields.append('status')
+
+    if 'conditions' in body:
+        err = _validate_rule_conditions(body['conditions'])
+        if err:
+            return JsonResponse({'success': False, 'error': err}, status=400)
+        rule.conditions = body['conditions']
+        rule.version += 1
+        update_fields.extend(['conditions', 'version'])
+
+    if update_fields:
+        rule.save(update_fields=update_fields + ['updated_at'])
+        logger.info("专家规则已更新: %s (fields=%s)", rule.name, update_fields)
+
+    return JsonResponse({
+        'success': True,
+        'message': f'规则 "{rule.name}" 已更新并立即生效',
+        'data': {
+            'rule_id': str(rule.rule_id),
+            'name': rule.name,
+            'description': rule.description,
+            'threat_type': rule.threat_type,
+            'severity': rule.severity,
+            'status': rule.status,
+            'conditions': rule.conditions,
+            'version': rule.version,
+            'updated_at': rule.updated_at.isoformat(),
+        }
+    })
+
+
+# ============================================
+# 溯源图 API
+# ============================================
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def alert_provenance_graph(request, alert_id):
+    """
+    GET /api/alerts/<uuid>/graph/
+
+    返回指定告警的溯源图数据，包含：
+      - nodes: 进程、文件、IP、注册表、用户、标签、场景节点
+      - edges: 节点间关系（TRIGGERS / SPAWNED_BY / READS_FILE 等）
+      - meta: 统计信息
+      - threat_logs: 参与检测的危险日志列表
+
+    前端可直接将 nodes/edges 传入 G6 / Cytoscape / vis.js 等图库渲染。
+    """
+    try:
+        alert = Alert.objects.select_related('log_event').get(alert_id=alert_id)
+    except Alert.DoesNotExist:
+        return JsonResponse({'success': False, 'error': '告警不存在'}, status=404)
+
+    from .models import ThreatLog
+    from .analyzer.graph import build_graph_from_threat_logs
+
+    threat_logs_qs = ThreatLog.objects.filter(alert=alert).order_by('event_timestamp')
+
+    threat_logs_data = []
+    for tl in threat_logs_qs:
+        threat_logs_data.append({
+            'log_id': str(tl.log_id),
+            'host': tl.host,
+            'event_type': tl.event_type,
+            'process_name': tl.process_name,
+            'process_pid': tl.process_pid,
+            'parent_pid': tl.parent_pid,
+            'ppname': tl.ppname,
+            'command_line': tl.command_line,
+            'file_path': tl.file_path,
+            'src_ip': tl.src_ip,
+            'dst_ip': tl.dst_ip,
+            'username': tl.username,
+            'contributed_labels': tl.contributed_labels,
+            'event_timestamp': tl.event_timestamp.isoformat() if tl.event_timestamp else None,
+            'log_event_id': str(tl.log_event_id) if tl.log_event_id else None,
+            'normalized_data': tl.normalized_data,
+        })
+
+    alert_data = {
+        'threat_type': alert.threat_type,
+        'matched_labels': (alert.rule_match_details or {}).get('matched_labels', []),
+        'severity': alert.severity,
+        'confidence': alert.confidence,
+    }
+
+    # 优先从 ThreatLog 重建图；若无则降级使用 rule_match_details 中存储的 graph_payload
+    if threat_logs_data:
+        graph = build_graph_from_threat_logs(alert_data, threat_logs_data)
+    else:
+        stored_graph = (alert.rule_match_details or {}).get('graph_payload', {})
+        graph = stored_graph if stored_graph else {'nodes': [], 'edges': [], 'meta': {}}
+
+    return JsonResponse({
+        'success': True,
+        'data': {
+            'alert_id': str(alert.alert_id),
+            'threat_type': alert.threat_type,
+            'severity': alert.severity,
+            'confidence': alert.confidence,
+            'description': alert.description,
+            'matched_labels': alert_data['matched_labels'],
+            'graph': graph,
+            'threat_logs': threat_logs_data,
+            'threat_logs_count': len(threat_logs_data),
+            'created_at': alert.created_at.isoformat(),
+        }
+    })
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def threat_logs_api(request):
+    """
+    GET /api/threat-logs/
+
+    查询危险日志列表，支持分页和过滤。
+    这些是经规则引擎确认为恶意的日志，单独存储供溯源分析。
+
+    查询参数：
+      alert_id   (uuid)   过滤指定告警的日志
+      host       (str)    按主机过滤
+      event_type (str)    按事件类型过滤
+      page / page_size    分页
+    """
+    try:
+        page = int(request.GET.get('page', 1))
+        page_size = int(request.GET.get('page_size', 50))
+        alert_id = request.GET.get('alert_id')
+        host = request.GET.get('host')
+        event_type = request.GET.get('event_type')
+
+        from .models import ThreatLog
+        qs = ThreatLog.objects.select_related('alert').order_by('-created_at')
+
+        if alert_id:
+            qs = qs.filter(alert__alert_id=alert_id)
+        if host:
+            qs = qs.filter(host=host)
+        if event_type:
+            qs = qs.filter(event_type=event_type)
+
+        paginator = Paginator(qs, page_size)
+        page_obj = paginator.get_page(page)
+
+        logs = []
+        for tl in page_obj:
+            logs.append({
+                'log_id': str(tl.log_id),
+                'alert_id': str(tl.alert_id),
+                'threat_type': tl.alert.threat_type if tl.alert else '',
+                'severity': tl.alert.severity if tl.alert else '',
+                'host': tl.host,
+                'event_type': tl.event_type,
+                'process_name': tl.process_name,
+                'process_pid': tl.process_pid,
+                'ppname': tl.ppname,
+                'command_line': tl.command_line,
+                'file_path': tl.file_path,
+                'src_ip': tl.src_ip,
+                'dst_ip': tl.dst_ip,
+                'username': tl.username,
+                'contributed_labels': tl.contributed_labels,
+                'event_timestamp': tl.event_timestamp.isoformat() if tl.event_timestamp else None,
+                'created_at': tl.created_at.isoformat(),
+            })
+
+        return JsonResponse({
+            'success': True,
+            'data': {
+                'logs': logs,
+                'total': paginator.count,
+                'page': page,
+                'page_size': page_size,
+                'total_pages': paginator.num_pages,
+            }
+        })
+    except Exception as e:
+        logger.error("查询 ThreatLog 失败: %s", e)
         return JsonResponse({'success': False, 'error': str(e)}, status=500)

@@ -13,6 +13,9 @@ urlpatterns = [
     path('collector/start/', views.start_collection, name='start_collection'),
     path('collector/stop/', views.stop_collection, name='stop_collection'),
 
+    # 多源取证日志上传 API
+    path('forensic/upload/', views.forensic_upload, name='forensic_upload'),
+
     # 告警 API
     path('alerts/', views.alerts_api, name='alerts'),
     path('alerts/<uuid:alert_id>/', views.update_alert, name='update_alert'),
@@ -41,4 +44,18 @@ urlpatterns = [
     path('llm/response-plan/', views.llm_response_plan, name='llm_response_plan'),
     path('llm/executive-summary/', views.llm_executive_summary, name='llm_executive_summary'),
     path('llm/mitre-map/', views.llm_mitre_map, name='llm_mitre_map'),
+
+    # 全流程 Pipeline API
+    path('pipeline/start/', views.pipeline_start, name='pipeline_start'),
+    path('pipeline/status/', views.pipeline_status, name='pipeline_status'),
+    path('pipeline/results/', views.pipeline_results, name='pipeline_results'),
+    path('pipeline/reanalyze/', views.pipeline_reanalyze, name='pipeline_reanalyze'),
+
+    # 专家自定义规则 CRUD（立即生效）
+    path('rules/custom/', views.custom_rules_api, name='custom_rules'),
+    path('rules/custom/<uuid:rule_id>/', views.custom_rule_detail, name='custom_rule_detail'),
+
+    # 溯源图 & 威胁日志
+    path('alerts/<uuid:alert_id>/graph/', views.alert_provenance_graph, name='alert_provenance_graph'),
+    path('threat-logs/', views.threat_logs_api, name='threat_logs'),
 ]

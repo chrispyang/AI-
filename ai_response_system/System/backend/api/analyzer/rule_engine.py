@@ -32,6 +32,8 @@ def log_event_to_payload(log_event: Any) -> dict[str, Any]:
         "dst_ip": extra_data.get("dest_ip", ""),
         "username": getattr(log_event, "user", "") or "",
         "severity_hint": extra_data.get("severity_hint", ""),
+        # expose extra_data at top level so engine.py can access original_event, ppname, registry_key etc.
+        "extra_data": extra_data,
         "raw": {
             "event_id": str(getattr(log_event, "event_id", "")),
             "extra_data": extra_data,
