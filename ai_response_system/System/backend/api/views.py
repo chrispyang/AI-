@@ -22,6 +22,59 @@ from .integration_hooks import analyze_log_event_and_create_alert
 logger = logging.getLogger(__name__)
 
 
+def _safe_int(value, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _build_collector_start_payload(data: dict) -> tuple[list, dict, int]:
+    """规范化采集启动参数，兼容前端不同命名。"""
+    platforms = data.get('platforms') or ['windows']
+    if isinstance(platforms, str):
+        platforms = [platforms]
+
+    global_host = (
+        data.get('listen_host')
+        or data.get('listen_address')
+        or data.get('bind_host')
+        or data.get('host')
+        or '0.0.0.0'
+    )
+    global_port = _safe_int(data.get('port'), 9999)
+
+    duration = data.get('duration', data.get('collection_duration', 300))
+    duration = _safe_int(duration, 300)
+    if duration < 0:
+        duration = 300
+
+    input_configs = data.get('configs') or {}
+    configs = {}
+    for platform in platforms:
+        base_port = 9999 if platform == 'windows' else 9998
+        platform_cfg = input_configs.get(platform, {}) if isinstance(input_configs, dict) else {}
+        host = (
+            platform_cfg.get('listen_host')
+            or platform_cfg.get('listen_address')
+            or platform_cfg.get('bind_host')
+            or platform_cfg.get('host')
+            or global_host
+        )
+        port = _safe_int(platform_cfg.get('port'), global_port if 'port' in data else base_port)
+        if port < 1 or port > 65535:
+            port = base_port
+
+        configs[platform] = {
+            **platform_cfg,
+            'listen_host': host,
+            'host': host,
+            'port': port,
+        }
+
+    return platforms, configs, duration
+
+
 # ============================================
 # 主页和文档
 # ============================================
@@ -606,16 +659,16 @@ def start_collection(request):
     """启动日志采集"""
     try:
         data = json.loads(request.body) if request.body else {}
-        platforms = data.get('platforms', None)  # ['windows', 'linux']
-        configs = data.get('configs', None)
-        duration = data.get('duration', 300)  # 默认5分钟
+        platforms, configs, duration = _build_collector_start_payload(data)
 
         collector = get_collector()
         collector.start_collection(platforms, configs, duration=duration)
+        status_data = collector.get_status()
 
         return JsonResponse({
             'success': True,
-            'message': '日志采集已启动'
+            'message': '日志采集已启动',
+            'data': status_data,
         })
 
     except Exception as e:
@@ -626,6 +679,7 @@ def start_collection(request):
         }, status=500)
 
 
+@csrf_exempt
 @api_view(['POST'])
 @permission_classes([AllowAny])
 def stop_collection(request):
@@ -634,9 +688,12 @@ def stop_collection(request):
         collector = get_collector()
         collector.stop_collection()
 
+        status_data = collector.get_status()
+
         return JsonResponse({
             'success': True,
-            'message': '日志采集已停止'
+            'message': '日志采集已停止',
+            'data': status_data,
         })
 
     except Exception as e:

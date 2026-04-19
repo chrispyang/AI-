@@ -6,15 +6,15 @@ export default {
   component: Layout,
   meta: {
     icon: 'material-symbols:fact-check',
-    title: "审计日志",
-    rank: 4
+    title: "操作记录",
+    rank: 7
   },
   children: [
     {
       path: "/audit/index",
       name: "Audit",
       component: () => import("@/views/security/audit/index.vue"),
-      meta: { title: "审计日志" }
+      meta: { title: "操作记录" }
     }
   ]
 } satisfies RouteConfigsTable;

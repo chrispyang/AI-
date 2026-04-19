@@ -5,7 +5,7 @@ Solar月赛靶机 - 攻击复现脚本
 
 使用方式：
   1. 在收集端启动Kellect采集（持续10分钟）：
-     kellet.exe -e 0xef -s 192.168.179.1:9999
+     kellet.exe -e 0xef -s 10.16.171.9:9999
   
   2. 在靶机上执行此脚本：
      python attack_simulation.py

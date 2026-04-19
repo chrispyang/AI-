@@ -4,7 +4,7 @@ export default {
   meta: {
     icon: "material-symbols:rule",
     title: "规则管理",
-    rank: 5
+    rank: 6
   },
   children: [
     {

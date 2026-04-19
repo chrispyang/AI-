@@ -3,7 +3,7 @@ import requests
 import json
 from datetime import datetime
 
-BASE_URL = "http://192.168.179.1:8000"
+BASE_URL = "http://10.16.171.9:8000"
 
 def fetch_alerts():
     """获取所有告警"""

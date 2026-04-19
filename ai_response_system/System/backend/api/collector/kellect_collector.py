@@ -31,8 +31,11 @@ class KellectCollector:
         self.collectors = {}  # platform -> collector instance
         self.is_running = False
         self.threads = []
-        self.event_queue = queue.Queue(maxsize=10000)  # 事件队列
+        self.event_queue = queue.Queue(maxsize=100000) 
+        self._analysis_queue = queue.Queue(maxsize=50000) 
         self.processors = []  # 事件处理器
+        self._batch_size = 100  # 每批写入DB条数（方案A）
+        self._batch_timeout = 0.5  # 批次最长等待秒数
 
         # Kellect路径配置 — 项目根目录下的 KellectAgent-Windows-2.0
         self.base_path = Path(settings.BASE_DIR).parent.parent.parent / 'KellectAgent-Windows-2.0'
@@ -46,10 +49,39 @@ class KellectCollector:
         self._collection_duration = DEFAULT_COLLECTION_DURATION
         self._auto_stop_timer = None
         self._event_count = 0
+        self._last_platforms: Dict = {}  # 停止后保留最后一次平台配置，供 get_status 使用
 
-        # 注册事件处理器
-        self.register_processor(self._process_and_save_event)
-        self.register_processor(self._file_output_processor)
+        # 注：方案A+B 重构后，处理器列表不再使用
+        # 文件输出和DB写入在 _flush_batch 中统一处理
+
+    def _to_int(self, value, default: int) -> int:
+        """安全转换整数。"""
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    def _normalize_platform_config(self, platform: str, config: Optional[Dict]) -> Dict:
+        """规范化单个平台配置，兼容前端与历史字段。"""
+        base = self._get_default_configs().get(platform, {})
+        cfg = {**base, **(config or {})}
+
+        listen_host = (
+            cfg.get('listen_host')
+            or cfg.get('listen_address')
+            or cfg.get('bind_host')
+            or cfg.get('host')
+            or base.get('host', '0.0.0.0')
+        )
+        port = self._to_int(cfg.get('port'), base.get('port', 9999))
+        if port < 1 or port > 65535:
+            port = base.get('port', 9999)
+
+        cfg['listen_host'] = listen_host
+        cfg['host'] = listen_host
+        cfg['port'] = port
+        cfg['event_flags'] = cfg.get('event_flags', base.get('event_flags', '0xaf'))
+        return cfg
 
     def _get_hostname(self) -> str:
         """获取主机名"""
@@ -60,28 +92,36 @@ class KellectCollector:
         """注册事件处理器"""
         self.processors.append(processor)
 
-    def _process_and_save_event(self, event_data: Dict):
-        """默认事件处理器：Kellect 与取证事件统一流程（转换 → 保存 → 规则分析）"""
+    def _convert_event_data(self, event_data: Dict) -> Optional[LogEvent]:
+        """将原始事件字典转换为 LogEvent 对象（不保存到DB）"""
         try:
             if event_data.get('_forensic'):
                 from .forensic_converter import convert_single_forensic_event
                 hostname = event_data.get('_hostname', self.hostname)
-                log_event = convert_single_forensic_event(event_data, hostname)
+                return convert_single_forensic_event(event_data, hostname)
             else:
-                log_event = self._convert_kellect_event(event_data)
-
-            if log_event:
-                log_event.save()
-                self._event_count += 1
-                if self._event_count % 100 == 0:
-                    logger.info(f"已采集 {self._event_count} 条事件")
-                try:
-                    from ..integration_hooks import analyze_log_event_and_create_alert
-                    analyze_log_event_and_create_alert(log_event, create_actions=False)
-                except Exception as ae:
-                    logger.debug(f"规则分析跳过: {ae}")
+                return self._convert_kellect_event(event_data)
         except Exception as e:
-            logger.error(f"保存事件失败: {e}")
+            logger.error(f"转换事件失败: {e}")
+            return None
+
+    def _bulk_save_events(self, log_events: List[LogEvent]):
+        """方案A：批量写入DB，将规则分析推入异步队列（方案B）"""
+        if not log_events:
+            return
+        try:
+            LogEvent.objects.bulk_create(log_events, ignore_conflicts=True)
+            self._event_count += len(log_events)
+            if self._event_count % 500 == 0 or self._event_count == len(log_events):
+                logger.info(f"已采集 {self._event_count} 条事件（本批 {len(log_events)} 条）")
+            # 方案B：将已保存的事件推入分析队列，不阻塞消费线程
+            for ev in log_events:
+                try:
+                    self._analysis_queue.put_nowait(ev)
+                except queue.Full:
+                    pass  # 分析队列满则跳过，不影响采集
+        except Exception as e:
+            logger.error(f"批量保存事件失败: {e}")
 
     def _file_output_processor(self, event_data: Dict):
         """文件输出处理器：原始 JSON 追写到 Solar_target 目录"""
@@ -210,9 +250,9 @@ class KellectCollector:
             if platform == 'windows':
                 exe_path = self.base_path / 'release' / 'kellect.exe'
                 if not exe_path.exists():
-                    logger.warning(
-                        f"Kellect 可执行文件不存在: {exe_path}\n"
-                        f"请在靶机上手动运行: kellect.exe -e 0xaf -s <宿主机IP>:{config.get('port', 9999)}"
+                    logger.info(
+                        f"本机未找到 kellect.exe（远程靶机模式），Socket 已就绪等待靶机连接。"
+                        f" 请在靶机上运行: kellect.exe -e 0xaf -s <宿主机IP>:{config.get('port', 9999)}"
                     )
                     return None
 
@@ -257,28 +297,70 @@ class KellectCollector:
             return None
 
     def _event_consumer_thread(self):
-        """事件消费线程：is_running=False 后继续排空队列再退出"""
+        """方案A：批量消费线程 — 攒够 batch_size 条或等满 batch_timeout 秒后一次性写入DB"""
+        batch: List[Dict] = []
+        last_flush = time.time()
+
         while True:
             try:
-                # 优先排空队列；停止后队列空了才退出
                 try:
-                    event_data = self.event_queue.get(timeout=1)
+                    event_data = self.event_queue.get(timeout=0.1)
+                    batch.append(event_data)
+                    self.event_queue.task_done()
                 except queue.Empty:
-                    if not self.is_running:
-                        break
-                    continue
+                    pass
 
-                # 调用所有处理器
-                for processor in self.processors:
-                    try:
-                        processor(event_data)
-                    except Exception as e:
-                        logger.error(f"事件处理器执行失败: {e}")
+                now = time.time()
+                should_flush = (
+                    len(batch) >= self._batch_size
+                    or (batch and now - last_flush >= self._batch_timeout)
+                )
 
-                self.event_queue.task_done()
+                if should_flush:
+                    self._flush_batch(batch)
+                    batch = []
+                    last_flush = now
+
+                # 停止后排空剩余事件再退出
+                if not self.is_running and self.event_queue.empty():
+                    if batch:
+                        self._flush_batch(batch)
+                    break
 
             except Exception as e:
                 logger.error(f"事件消费线程异常: {e}")
+
+    def _flush_batch(self, batch: List[Dict]):
+        """将一批原始事件转换 → 写文件 → 批量写DB"""
+        log_events: List[LogEvent] = []
+        for event_data in batch:
+            # 文件输出（快）
+            self._file_output_processor(event_data)
+            # 转换为 LogEvent 对象
+            log_event = self._convert_event_data(event_data)
+            if log_event:
+                log_events.append(log_event)
+        # 批量写入DB
+        self._bulk_save_events(log_events)
+
+    def _analysis_worker_thread(self):
+        """方案B：独立的规则分析线程，低优先级异步处理已入库的事件"""
+        while True:
+            try:
+                try:
+                    log_event = self._analysis_queue.get(timeout=2)
+                except queue.Empty:
+                    if not self.is_running and self._analysis_queue.empty():
+                        break
+                    continue
+                try:
+                    from ..integration_hooks import analyze_log_event_and_create_alert
+                    analyze_log_event_and_create_alert(log_event, create_actions=False)
+                except Exception as ae:
+                    logger.debug(f"规则分析跳过: {ae}")
+                self._analysis_queue.task_done()
+            except Exception as e:
+                logger.error(f"规则分析线程异常: {e}")
 
     def _socket_listener_thread(self, host: str, port: int):
         """Socket监听线程 - 接收Kellect输出"""
@@ -319,46 +401,94 @@ class KellectCollector:
             if server_socket:
                 server_socket.close()
 
+    @staticmethod
+    def _fix_kellect_json(raw: str) -> str:
+        """修复 kellect 输出的非标准 JSON。
+
+        kellect 用手工 string::append 拼接 JSON，不做 JSON 转义。
+        因此字符串值内的 \\ 全部是原始路径字符，不是 JSON 转义序列。
+        kellect 会 removeQuotes，因此字符串值内不会出现 " 字符。
+
+        状态机遍历：在字符串值内部将每个 \\ 转为 \\\\\\\\，
+        控制字符（< 0x20）转为 \\uXXXX。
+        """
+        result = []
+        in_string = False
+        i = 0
+        n = len(raw)
+
+        while i < n:
+            c = raw[i]
+            if not in_string:
+                result.append(c)
+                if c == '"':
+                    in_string = True
+                i += 1
+            else:
+                if c == '"':
+                    # 结束字符串
+                    result.append(c)
+                    in_string = False
+                elif c == '\\':
+                    # kellect 中的 \ 都是路径字面字符，统一转义
+                    result.append('\\\\')
+                elif ord(c) < 0x20:
+                    # 控制字符必须在 JSON 中转义
+                    result.append(f'\\u{ord(c):04x}')
+                else:
+                    result.append(c)
+                i += 1
+
+        return ''.join(result)
+
     def _handle_kellect_connection(self, client_socket):
         """处理Kellect客户端连接"""
         try:
-            buffer = ""
+            byte_buffer = b""
             while self.is_running:
                 try:
-                    data = client_socket.recv(8192)
+                    data = client_socket.recv(65536)
                     if not data:
                         break
 
-                    # 解码数据
-                    text = data.decode('utf-8', errors='ignore')
-                    buffer += text
+                    byte_buffer += data
 
-                    # 按行分割JSON对象
-                    lines = buffer.split('\n')
-                    buffer = lines[-1]  # 保留不完整的行
+                    # 按换行字节拆分，保证 UTF-8 多字节字符不被截断
+                    while b'\n' in byte_buffer:
+                        line_bytes, byte_buffer = byte_buffer.split(b'\n', 1)
+                        line = line_bytes.decode('utf-8', errors='replace').strip()
+                        if not line:
+                            continue
 
-                    for line in lines[:-1]:
-                        line = line.strip()
-                        if line:
+                        # Stage 1: 直接尝试解析
+                        try:
+                            event_data = json.loads(line)
+                        except json.JSONDecodeError:
+                            # Stage 2: 状态机修复（处理所有 \\ 和控制字符）
                             try:
-                                event_data = json.loads(line)
+                                fixed = self._fix_kellect_json(line)
+                                event_data = json.loads(fixed)
                             except json.JSONDecodeError:
-                                # Kellect 在 Windows 路径/StackInfo 中输出非法转义：
-                                # 1. \u 后面不是 4 位十六进制（如 \uXXXX 路径片段）
-                                # 2. \ 后面不是合法 JSON 转义字符
-                                # 两步修复，顺序不能颠倒
-                                fixed = re.sub(r'\\u(?![0-9a-fA-F]{4})', r'\\\\u', line)
-                                fixed = re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', fixed)
+                                # Stage 3: 截断 args 保留基本字段
                                 try:
-                                    event_data = json.loads(fixed)
-                                except json.JSONDecodeError as e2:
-                                    logger.warning(f"JSON解析失败(已尝试修复): {line[:200]}... {e2}")
+                                    m = re.search(r'"args"\s*:\s*\{', fixed)
+                                    if m:
+                                        truncated = fixed[:m.start()] + '"args":{}}'
+                                        event_data = json.loads(truncated)
+                                        logger.debug("JSON修复: args字段被丢弃")
+                                    else:
+                                        raise json.JSONDecodeError("no args", fixed, 0)
+                                except json.JSONDecodeError as e3:
+                                    logger.warning(
+                                        f"JSON解析失败(所有修复均失败): {line[:300]}... {e3}"
+                                    )
                                     continue
-                            # 放入队列
-                            try:
-                                self.event_queue.put(event_data, timeout=1)
-                            except queue.Full:
-                                logger.warning("事件队列已满，丢弃事件")
+
+                        # 放入队列
+                        try:
+                            self.event_queue.put(event_data, timeout=1)
+                        except queue.Full:
+                            logger.warning("事件队列已满，丢弃事件")
 
                 except OSError:
                     continue
@@ -386,8 +516,14 @@ class KellectCollector:
             return
 
         platforms = platforms or self._detect_platforms()
-        configs = configs or self._get_default_configs()
-        self._collection_duration = duration or DEFAULT_COLLECTION_DURATION
+        default_configs = self._get_default_configs()
+        configs = configs or default_configs
+        normalized_configs = {
+            platform: self._normalize_platform_config(platform, configs.get(platform))
+            for platform in platforms
+        }
+        duration_val = self._to_int(duration, DEFAULT_COLLECTION_DURATION)
+        self._collection_duration = duration_val if duration_val > 0 else 0
 
         self.is_running = True
         self._collection_start_time = time.time()
@@ -395,7 +531,7 @@ class KellectCollector:
         logger.info(f"开始日志采集，平台: {platforms}，时长: {self._collection_duration}秒")
 
         try:
-            # 启动事件消费线程
+            # 启动事件消费线程（方案A：批量写入）
             consumer_thread = threading.Thread(
                 target=self._event_consumer_thread,
                 daemon=True
@@ -403,13 +539,20 @@ class KellectCollector:
             consumer_thread.start()
             self.threads.append(consumer_thread)
 
+            # 启动规则分析线程（方案B：异步分析，不阻塞采集入库）
+            analysis_thread = threading.Thread(
+                target=self._analysis_worker_thread,
+                daemon=True
+            )
+            analysis_thread.start()
+            self.threads.append(analysis_thread)
+
             # 为每个平台启动采集
             for platform in platforms:
-                if platform in configs:
-                    config = configs[platform]
+                if platform in normalized_configs:
+                    config = normalized_configs[platform]
 
-                    # Socket 始终绑定 0.0.0.0 以接受远程靶机连接
-                    listen_host = '0.0.0.0'
+                    listen_host = config.get('listen_host', config.get('host', '0.0.0.0'))
                     listen_port = config.get('port', 9999)
 
                     # 启动Socket监听线程
@@ -433,13 +576,16 @@ class KellectCollector:
                     else:
                         logger.info(f"{platform} Socket监听已就绪，等待远程Kellect连接 {listen_host}:{listen_port}")
 
-            # 启动自动停止定时器
-            self._auto_stop_timer = threading.Timer(
-                self._collection_duration, self._auto_stop_collection
-            )
-            self._auto_stop_timer.daemon = True
-            self._auto_stop_timer.start()
-            logger.info(f"日志采集启动完成，将在 {self._collection_duration} 秒后自动停止")
+            # 启动自动停止定时器（0 表示不限时）
+            if self._collection_duration > 0:
+                self._auto_stop_timer = threading.Timer(
+                    self._collection_duration, self._auto_stop_collection
+                )
+                self._auto_stop_timer.daemon = True
+                self._auto_stop_timer.start()
+                logger.info(f"日志采集启动完成，将在 {self._collection_duration} 秒后自动停止")
+            else:
+                logger.info("日志采集启动完成，已设置为不限时采集")
 
         except Exception as e:
             logger.error(f"启动采集失败: {e}")
@@ -477,6 +623,17 @@ class KellectCollector:
             except Exception as e:
                 logger.error(f"停止{platform}采集器失败: {e}")
 
+        # 停止前保存平台配置，使 get_status() 在 collectors 清空后仍能返回正确状态
+        self._last_platforms = {}
+        for platform, collector in self.collectors.items():
+            cfg = collector.get('config', {})
+            self._last_platforms[platform] = {
+                'is_running': False,
+                'host': cfg.get('listen_host', cfg.get('host', '0.0.0.0')),
+                'port': cfg.get('port', 9999),
+                'events_received': self._event_count,
+                'uptime_seconds': 0,
+            }
         self.collectors.clear()
 
         # 等待线程结束
@@ -492,12 +649,21 @@ class KellectCollector:
     def get_status(self) -> Dict:
         """获取采集器状态"""
         elapsed = time.time() - self._collection_start_time if self._collection_start_time else 0
-        remaining = max(0, self._collection_duration - elapsed) if self.is_running else 0
+        remaining = max(0, self._collection_duration - elapsed) if (self.is_running and self._collection_duration > 0) else 0
+
+        first_platform = next(iter(self.collectors.keys()), '')
+        first_config = self.collectors.get(first_platform, {}).get('config', {}) if first_platform else {}
 
         status = {
             'is_running': self.is_running,
             'hostname': self.hostname,
+            'platform': first_platform,
+            'port': first_config.get('port', 9999),
+            'listen_host': first_config.get('listen_host', first_config.get('host', '0.0.0.0')),
+            'events_received': self._event_count,
+            'uptime_seconds': int(elapsed) if self.is_running else 0,
             'collectors': {},
+            'platforms': {},
             'queue_size': self.event_queue.qsize(),
             'threads_count': len(self.threads),
             'event_count': self._event_count,
@@ -507,15 +673,34 @@ class KellectCollector:
             'solar_target_path': str(self.solar_target_dir / 'kellect_events.jsonl'),
         }
 
-        for platform, collector in self.collectors.items():
-            process = collector.get('process')
-            status['collectors'][platform] = {
-                'running': process.poll() is None if process else False,
-                'pid': process.pid if process else None,
-                'start_time': collector.get('start_time'),
-                'uptime': time.time() - collector.get('start_time', 0) if collector.get('start_time') else 0,
-                'mode': 'local' if process else 'remote_socket',
-            }
+        if self.collectors:
+            for platform, collector in self.collectors.items():
+                process = collector.get('process')
+                cfg = collector.get('config', {})
+                uptime = time.time() - collector.get('start_time', 0) if collector.get('start_time') else 0
+                process_running = process.poll() is None if process else False
+                collector_running = self.is_running
+                status['collectors'][platform] = {
+                    'running': collector_running,
+                    'process_running': process_running,
+                    'pid': process.pid if process else None,
+                    'start_time': collector.get('start_time'),
+                    'uptime': uptime,
+                    'mode': 'local' if process else 'remote_socket',
+                    'listen_host': cfg.get('listen_host', cfg.get('host', '0.0.0.0')),
+                    'port': cfg.get('port'),
+                }
+                status['platforms'][platform] = {
+                    'is_running': collector_running,
+                    'host': cfg.get('listen_host', cfg.get('host', '0.0.0.0')),
+                    'port': cfg.get('port', 9999),
+                    'events_received': self._event_count,
+                    'uptime_seconds': int(uptime),
+                }
+        elif self._last_platforms:
+            # collectors 已清空（停止后），使用最后一次平台状态（is_running=False）
+            for platform, pstatus in self._last_platforms.items():
+                status['platforms'][platform] = pstatus
 
         return status
 

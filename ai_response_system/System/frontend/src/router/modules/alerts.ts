@@ -4,7 +4,7 @@ export default {
   meta: {
     icon: "ep:list",
     title: "告警列表",
-    rank: 2
+    rank: 4
   },
   children: [
     {

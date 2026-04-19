@@ -13,7 +13,7 @@
             <span>← 返回</span>
           </button> 
         </div>
-        <h1 class="header-title">轻量级 AI 驱动全过程威胁响应系统</h1>
+        <h1 class="header-title">AI 驱动全过程威胁响应系统</h1>
         <div class="header-side right-side">
           <span class="status-item">AI 引擎: <i class="text-blue">运行中</i></span>
           <span class="status-item">Agent 联通率: <i class="text-blue">98%</i></span>

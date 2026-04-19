@@ -3,7 +3,7 @@ param(
     [int]$MaxAlerts = 10
 )
 
-$BaseURL = "http://192.168.179.1:8000"
+$BaseURL = "http://10.16.171.9:8000"
 $lastAlertCount = 0
 $lastEventCount = 0
 $seenAlertIds = @()
