@@ -141,7 +141,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     ...init
   });
   const json = await res.json();
-  if (!json.success && !json.error === undefined) {
+  if (!res.ok || json.success === false) {
     throw new Error(json.error || `Request failed: ${res.status}`);
   }
   return json;
@@ -409,6 +409,23 @@ export async function checkLLMHealth(): Promise<any> {
   return res.data;
 }
 
+export interface ChatMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export async function llmChat(params: {
+  question: string;
+  history?: ChatMessage[];
+  alert_context?: { alert_id?: string; threat_type?: string; severity?: string } | null;
+}): Promise<string> {
+  const res = await request<ApiResponse<{ reply: string }>>("/llm/chat/", {
+    method: "POST",
+    body: JSON.stringify(params)
+  });
+  return res.data?.reply || "";
+}
+
 export interface LLMExplainParams {
   scenario?: string;
   alert_id?: string;
@@ -430,6 +447,19 @@ export async function llmResponsePlan(params: LLMExplainParams): Promise<string>
     body: JSON.stringify(params)
   });
   return res.data?.plan || "";
+}
+
+export async function llmResponsePlanWithScript(params: {
+  scenario?: string;
+  severity?: string;
+  matched_labels?: string[];
+  normalized_events?: any[];
+}): Promise<string> {
+  const res = await request<ApiResponse<{ content: string }>>("/llm/response-plan-with-script/", {
+    method: "POST",
+    body: JSON.stringify(params)
+  });
+  return res.data?.content || "";
 }
 
 export async function llmExecutiveSummary(params: LLMExplainParams): Promise<string> {

@@ -1,5 +1,5 @@
 import sys, os, django
-sys.path.insert(0, r'C:\Users\User\Desktop\Bisai\ai_response_system\System\backend')
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'backend'))
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'core.settings')
 django.setup()
 

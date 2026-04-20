@@ -324,6 +324,7 @@ async function handleSubmit() {
     }
 
     visible.value = false;
+    await new Promise(resolve => setTimeout(resolve, 300));
     emit("success");
   } catch (err) {
     ElMessage.error(isEdit.value ? "更新规则失败" : "创建规则失败");

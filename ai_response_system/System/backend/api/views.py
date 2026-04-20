@@ -1263,6 +1263,7 @@ def llm_explain_threat(request):
     使用 LLM 解读威胁场景
     Body:
         scenario (str): 攻击场景代码
+        alert_id (str, 可选): 若提供则自动从 DB 补全 matched_labels/confidence/normalized_events
         matched_labels (list): 匹配标签
         severity (str): 严重级别
         confidence (float): 置信度
@@ -1272,12 +1273,37 @@ def llm_explain_threat(request):
         from .LLMBase.service import get_llm_service
         data = json.loads(request.body)
 
+        matched_labels = data.get('matched_labels', [])
+        confidence = float(data.get('confidence', 0.0))
+        normalized_events = data.get('normalized_events', [])
+        severity = data.get('severity', 'unknown')
+        scenario = data.get('scenario', 'UNKNOWN')
+
+        # 若前端传了 alert_id，从 DB 补全更丰富的上下文
+        alert_id = data.get('alert_id')
+        if alert_id:
+            try:
+                alert_obj = Alert.objects.get(alert_id=alert_id)
+                ai = alert_obj.ai_analysis or {}
+                if not matched_labels:
+                    matched_labels = ai.get('matched_labels', []) or alert_obj.matched_labels or []
+                if confidence == 0.0:
+                    confidence = float(ai.get('confidence', 0.0))
+                if severity == 'unknown':
+                    severity = alert_obj.severity or severity
+                if scenario == 'UNKNOWN':
+                    scenario = alert_obj.threat_type or scenario
+                if not normalized_events:
+                    normalized_events = ai.get('normalized_events', [])
+            except Alert.DoesNotExist:
+                pass
+
         result = get_llm_service().explain_threat(
-            scenario=data.get('scenario', 'UNKNOWN'),
-            matched_labels=data.get('matched_labels', []),
-            severity=data.get('severity', 'unknown'),
-            confidence=float(data.get('confidence', 0.0)),
-            normalized_events=data.get('normalized_events', []),
+            scenario=scenario,
+            matched_labels=matched_labels,
+            severity=severity,
+            confidence=confidence,
+            normalized_events=normalized_events,
         )
         return JsonResponse({'success': True, 'data': result})
     except Exception as e:
@@ -1354,6 +1380,60 @@ def llm_mitre_map(request):
         return JsonResponse({'success': True, 'data': result})
     except Exception as e:
         logger.error(f"MITRE ATT&CK 映射失败: {e}")
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def llm_response_plan_with_script(request):
+    """
+    生成应急处置方案 + 自动化处置脚本（一体化）
+    Body:
+        scenario (str): 攻击场景
+        severity (str): 严重级别
+        matched_labels (list): 匹配标签
+        normalized_events (list): 规范化事件（可选）
+    """
+    try:
+        from .LLMBase.service import get_llm_service
+        data = json.loads(request.body)
+        result = get_llm_service().recommend_response_with_script(
+            scenario=data.get('scenario', 'UNKNOWN'),
+            severity=data.get('severity', 'unknown'),
+            matched_labels=data.get('matched_labels', []),
+            normalized_events=data.get('normalized_events', []),
+        )
+        return JsonResponse({'success': True, 'data': result})
+    except Exception as e:
+        logger.error(f"LLM 应急方案+脚本生成失败: {e}")
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def llm_chat(request):
+    """
+    通用 AI 安全助手对话接口（支持多轮历史）
+    Body:
+        question (str): 用户本轮问题
+        history (list): 历史消息 [{"role": "user"/"assistant", "content": str}]
+        alert_context (dict, 可选): 当前选中的告警上下文
+    """
+    try:
+        from .LLMBase.service import get_llm_service
+        data = json.loads(request.body)
+        question = data.get('question', '').strip()
+        if not question:
+            return JsonResponse({'success': False, 'error': '缺少 question'}, status=400)
+
+        result = get_llm_service().chat(
+            question=question,
+            history=data.get('history', []),
+            alert_context=data.get('alert_context'),
+        )
+        return JsonResponse({'success': True, 'data': result})
+    except Exception as e:
+        logger.error(f"LLM 对话失败: {e}")
         return JsonResponse({'success': False, 'error': str(e)}, status=500)
 
 

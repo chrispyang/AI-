@@ -71,9 +71,12 @@ import {
   checkLLMHealth,
   llmExplain,
   llmResponsePlan,
+  llmResponsePlanWithScript,
   llmExecutiveSummary,
   llmMitreMap,
-  type LLMExplainParams
+  llmChat,
+  type LLMExplainParams,
+  type ChatMessage as ApiChatMessage
 } from "@/api/security";
 import QuickActions from "./QuickActions.vue";
 import ChatMessage from "./ChatMessage.vue";
@@ -176,9 +179,16 @@ async function handleQuickAction(action: string) {
     severity: selectedAlert.value.severity
   };
 
+  const actionLabels: Record<string, string> = {
+    threat_explain: "威胁解读",
+    response_plan: "应急方案（含处置脚本）",
+    executive_summary: "高管摘要",
+    mitre_map: "ATT&CK映射"
+  };
+
   messages.value.push({
     role: "user",
-    content: `请执行${action}`,
+    content: `请为告警【${selectedAlert.value.threat_type}】生成${actionLabels[action] || action}`,
     time: new Date().toISOString()
   });
 
@@ -189,11 +199,15 @@ async function handleQuickAction(action: string) {
     let content = "";
     switch (action) {
       case "threat_explain":
-        // console.log(params);  
         content = await llmExplain(params);
         break;
       case "response_plan":
-        content = await llmResponsePlan(params);
+        // 调用一体化接口：案例处置意见 + 自动化处置脚本
+        content = await llmResponsePlanWithScript({
+          scenario: selectedAlert.value.threat_type,
+          severity: selectedAlert.value.severity,
+          matched_labels: selectedAlert.value.matched_labels || []
+        });
         break;
       case "executive_summary":
         content = await llmExecutiveSummary(params);
@@ -237,23 +251,32 @@ async function sendMessage() {
   scrollToBottom();
 
   try {
-    const params: LLMExplainParams = selectedAlert.value
+    // 把最近 10 条历史传给后端，实现多轮对话
+    const history: ApiChatMessage[] = messages.value
+      .slice(-11, -1)
+      .map(m => ({ role: m.role, content: m.content }));
+
+    const alertCtx = selectedAlert.value
       ? {
           alert_id: selectedAlert.value.alert_id,
-          scenario: selectedAlert.value.threat_type,
-          matched_labels: selectedAlert.value.matched_labels,
+          threat_type: selectedAlert.value.threat_type,
           severity: selectedAlert.value.severity
         }
-      : {};
+      : null;
 
-    const response = await llmExplain({ ...params, scenario: question });
+    const reply = await llmChat({ question, history, alert_context: alertCtx });
     messages.value.push({
       role: "assistant",
-      content: response || "未获取到有效响应",
+      content: reply || "未获取到有效响应",
       time: new Date().toISOString()
     });
   } catch {
     ElMessage.error("请求失败，请重试");
+    messages.value.push({
+      role: "assistant",
+      content: "抱歉，处理您的请求时发生错误。",
+      time: new Date().toISOString()
+    });
   } finally {
     loading.value = false;
     scrollToBottom();

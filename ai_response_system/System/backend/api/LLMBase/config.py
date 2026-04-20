@@ -37,9 +37,9 @@ class LLMConfig:
         )
     )
 
-    # 模型名称（留空则由 LM Studio 自动使用当前加载的模型）
+    # 模型名称（与 LM Studio 中加载的模型 ID 一致）
     model_name: str = field(
-        default_factory=lambda: os.environ.get("LLM_MODEL_NAME", "")
+        default_factory=lambda: os.environ.get("LLM_MODEL_NAME", "baronllm")
     )
 
     # 请求超时（秒）

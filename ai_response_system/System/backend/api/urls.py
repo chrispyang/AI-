@@ -44,6 +44,8 @@ urlpatterns = [
     path('llm/response-plan/', views.llm_response_plan, name='llm_response_plan'),
     path('llm/executive-summary/', views.llm_executive_summary, name='llm_executive_summary'),
     path('llm/mitre-map/', views.llm_mitre_map, name='llm_mitre_map'),
+    path('llm/chat/', views.llm_chat, name='llm_chat'),
+    path('llm/response-plan-with-script/', views.llm_response_plan_with_script, name='llm_response_plan_with_script'),
 
     # 全流程 Pipeline API
     path('pipeline/start/', views.pipeline_start, name='pipeline_start'),

@@ -13,9 +13,11 @@ from typing import Any
 from .prompts import (
     THREAT_EXPLANATION_PROMPT,
     RESPONSE_RECOMMENDATION_PROMPT,
+    RESPONSE_PLAN_WITH_SCRIPT_PROMPT,
     LOG_ANOMALY_PROMPT,
     EXECUTIVE_SUMMARY_PROMPT,
     MITRE_MAPPING_PROMPT,
+    CHAT_SYSTEM_PROMPT,
 )
 
 logger = logging.getLogger(__name__)
@@ -58,26 +60,15 @@ class LLMAnalysisService:
         confidence: float,
         normalized_events: list[dict],
     ) -> dict[str, Any]:
-        """
-        调用 LLM 解读威胁场景，生成人类可读分析报告。
-
-        Args:
-            scenario:          检测到的攻击场景代码
-            matched_labels:    规则引擎匹配的标签列表
-            severity:          严重级别 (low/medium/high/critical)
-            confidence:        置信度 (0.0 ~ 1.0)
-            normalized_events: 规范化的事件列表
-
-        Returns:
-            {
-              "analysis": str,      # LLM 生成的中文分析
-              "llm_used": bool,
-              "error": str | None   # 调用失败时记录异常
-            }
-        """
         labels = ", ".join(sorted(matched_labels)) if matched_labels else "无"
-        event_types = ", ".join(sorted({e.get("event_type", "unknown") for e in normalized_events}))
-        hosts = ", ".join({e.get("host", "unknown") for e in normalized_events if e.get("host")})
+        event_types = ", ".join(sorted({e.get("event_type", "unknown") for e in normalized_events})) or "未知"
+        hosts = ", ".join({e.get("host", "unknown") for e in normalized_events if e.get("host")}) or "未知"
+        processes = ", ".join({e.get("process_name", "") for e in normalized_events if e.get("process_name")}) or "未知"
+        file_paths = ", ".join({e.get("file_path", "") for e in normalized_events if e.get("file_path")}) or "无"
+        ips = ", ".join({
+            e.get("dst_ip", "") or e.get("src_ip", "")
+            for e in normalized_events if e.get("dst_ip") or e.get("src_ip")
+        }) or "无"
 
         try:
             analysis = self._invoke_chain(
@@ -86,9 +77,12 @@ class LLMAnalysisService:
                     "scenario": scenario,
                     "labels": labels,
                     "severity": severity,
-                    "confidence": f"{confidence:.0%}",
+                    "confidence": f"{confidence:.0%}" if confidence else "未知",
                     "event_types": event_types,
-                    "hosts": hosts or "未知",
+                    "hosts": hosts,
+                    "processes": processes,
+                    "file_paths": file_paths,
+                    "ip_addresses": ips,
                 },
             )
             logger.info("LLM 威胁解读完成，场景=%s", scenario)
@@ -96,8 +90,8 @@ class LLMAnalysisService:
         except Exception as exc:
             logger.warning("LLM 调用失败，降级为静态摘要: %s", exc)
             fallback = (
-                f"检测到攻击场景 {scenario}（严重级别: {severity}，置信度: {confidence:.0%}）。"
-                f"匹配标签: {labels}。事件类型: {event_types}。"
+                f"检测到攻击场景 **{scenario}**（严重级别: {severity}）。\n"
+                f"匹配标签: {labels}。观测事件类型: {event_types}。\n"
                 "请人工进一步研判。"
             )
             return {"analysis": fallback, "llm_used": False, "error": str(exc)}
@@ -146,6 +140,66 @@ class LLMAnalysisService:
             logger.warning("LLM 调用失败，降级为基础响应: %s", exc)
             fallback = "\n".join(f"- {a}" for a in recommended_actions) or "- 请人工评估"
             return {"response_plan": fallback, "llm_used": False, "error": str(exc)}
+
+    # ------------------------------------------------------------------
+    # 2b. 应急处置方案 + 自动化处置脚本（一体化）
+    # ------------------------------------------------------------------
+
+    def recommend_response_with_script(
+        self,
+        scenario: str,
+        severity: str,
+        matched_labels: list[str],
+        normalized_events: list[dict],
+    ) -> dict[str, Any]:
+        """
+        调用 LLM 同时生成案例处置意见和自动化处置脚本。
+
+        Returns:
+            {
+              "content": str,       # Markdown 格式，包含处置意见和脚本两个章节
+              "llm_used": bool,
+              "error": str | None
+            }
+        """
+        labels = ", ".join(sorted(matched_labels)) if matched_labels else "无"
+        processes = ", ".join({
+            e.get("process_name", "") for e in normalized_events if e.get("process_name")
+        }) or "未知"
+        file_paths = ", ".join({
+            e.get("file_path", "") for e in normalized_events if e.get("file_path")
+        }) or "无"
+        ips = ", ".join({
+            e.get("dst_ip", "") or e.get("src_ip", "")
+            for e in normalized_events
+            if e.get("dst_ip") or e.get("src_ip")
+        }) or "无"
+
+        try:
+            content = self._invoke_chain(
+                RESPONSE_PLAN_WITH_SCRIPT_PROMPT,
+                {
+                    "scenario": scenario,
+                    "severity": severity,
+                    "processes": processes,
+                    "file_paths": file_paths,
+                    "ip_addresses": ips,
+                    "labels": labels,
+                },
+            )
+            logger.info("LLM 应急方案+脚本生成完成，场景=%s", scenario)
+            return {"content": content, "llm_used": True, "error": None}
+        except Exception as exc:
+            logger.warning("LLM 应急方案+脚本生成失败，降级: %s", exc)
+            fallback = (
+                f"## 一、案例处置意见\n\n"
+                f"检测到攻击场景 **{scenario}**（严重级别: {severity}，匹配标签: {labels}）。\n"
+                f"请立即隔离受影响主机，保留日志后进行人工研判。\n\n"
+                f"## 二、自动化处置脚本\n\n"
+                f"LLM 暂时不可用，请手动执行基础隔离命令。\n"
+                f"```powershell\n# 隔离网络（示例）\nnetsh advfirewall set allprofiles state on\n```\n"
+            )
+            return {"content": fallback, "llm_used": False, "error": str(exc)}
 
     # ------------------------------------------------------------------
     # 3. 单条日志异常研判
@@ -268,6 +322,62 @@ class LLMAnalysisService:
             logger.warning("MITRE ATT&CK 映射失败: %s", exc)
             return {
                 "mitre_mapping": "MITRE 映射需要 LLM 支持，请检查 LLM 连接。",
+                "llm_used": False,
+                "error": str(exc),
+            }
+
+    # ------------------------------------------------------------------
+    # 6. 通用对话（带历史上下文）
+    # ------------------------------------------------------------------
+
+    def chat(
+        self,
+        question: str,
+        history: list[dict] | None = None,
+        alert_context: dict | None = None,
+    ) -> dict[str, Any]:
+        """
+        通用对话接口，支持多轮历史和可选的告警上下文。
+
+        Args:
+            question:       用户本轮输入
+            history:        历史消息列表，每条 {"role": "user"/"assistant", "content": str}
+            alert_context:  可选的告警上下文字典（包含 threat_type/severity/alert_id 等）
+
+        Returns:
+            {"reply": str, "llm_used": bool, "error": str|None}
+        """
+        from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
+
+        system_content = CHAT_SYSTEM_PROMPT
+        if alert_context:
+            system_content += (
+                f"\n\n当前用户选择了告警：\n"
+                f"- 告警ID: {alert_context.get('alert_id', '未知')}\n"
+                f"- 威胁类型: {alert_context.get('threat_type', '未知')}\n"
+                f"- 严重级别: {alert_context.get('severity', '未知')}\n"
+            )
+
+        messages = [SystemMessage(content=system_content)]
+
+        for h in (history or []):
+            role = h.get("role", "")
+            content = h.get("content", "")
+            if role == "user":
+                messages.append(HumanMessage(content=content))
+            elif role == "assistant":
+                messages.append(AIMessage(content=content))
+
+        messages.append(HumanMessage(content=question))
+
+        try:
+            llm = self._get_llm()
+            response = llm.invoke(messages)
+            return {"reply": response.content, "llm_used": True, "error": None}
+        except Exception as exc:
+            logger.warning("LLM 对话失败: %s", exc)
+            return {
+                "reply": "抱歉，AI 助手暂时无法响应，请稍后重试。",
                 "llm_used": False,
                 "error": str(exc),
             }
