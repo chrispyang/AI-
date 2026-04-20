@@ -1751,18 +1751,18 @@ def _validate_rule_conditions(conditions: dict) -> str | None:
         if not all(isinstance(v, str) for v in val):
             return f"conditions.match.{key} 列表元素必须全为字符串"
 
-    labels = conditions.get('labels')
-    if labels is None:
-        return "conditions 必须包含 'labels' 字段"
-    if not isinstance(labels, list) or len(labels) == 0:
-        return "conditions.labels 必须是非空列表"
+    labels = conditions.get('labels', [])
+    if not isinstance(labels, list):
+        return "conditions.labels 必须是列表"
     invalid = [l for l in labels if l not in _VALID_LABEL_CODES]
     if invalid:
         return f"conditions.labels 包含无效标签码: {invalid}，有效码: {sorted(_VALID_LABEL_CODES)}"
 
-    # 至少一个非空 match 字段
-    if not any(v for v in match_spec.values()):
-        return "conditions.match 至少需要一个非空匹配字段"
+    # match 或 labels 至少一个非空
+    has_match = any(bool(v) for v in match_spec.values())
+    has_labels = len(labels) > 0
+    if not has_match and not has_labels:
+        return "conditions.match 和 conditions.labels 不能同时为空，至少需要一个匹配条件或触发标签"
 
     return None
 
